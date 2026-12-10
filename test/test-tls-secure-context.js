@@ -185,6 +185,34 @@ function testShape() {
     tls.createSecureContext({ maxVersion: 'TLSv9' });
   }, { code: 'ERR_TLS_INVALID_PROTOCOL_VERSION' });
 
+  // Options the engine cannot honour are refused, not dropped.
+  assert.throws(function() {
+    tls.createSecureContext({ pfx: Buffer.from('x') });
+  }, /pfx is not supported/);
+  var encrypted = '-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n' +
+    '-----END ENCRYPTED PRIVATE KEY-----\n';
+  assert.throws(function() {
+    tls.createSecureContext({ cert: CLIENT_CERT, key: encrypted, passphrase: 'x' });
+  }, /encrypted keys are not supported/);
+  assert.throws(function() {
+    tls.createSecureContext({ cert: CLIENT_CERT, key: { pem: encrypted, passphrase: 'x' } });
+  }, /encrypted keys are not supported/);
+  // A passphrase beside an unencrypted key is harmless, as in Node.
+  tls.createSecureContext({ cert: CLIENT_CERT, key: CLIENT_KEY, passphrase: 'x' });
+
+  // An https.Agent never pools connections made under different contexts.
+  var agent = new https.Agent({ keepAlive: true });
+  var where = { host: 'localhost', port: 443 };
+  var one = tls.createSecureContext({ cert: CLIENT_CERT, key: CLIENT_KEY });
+  var two = tls.createSecureContext({ cert: CLIENT_CERT, key: CLIENT_KEY });
+  assert.strictEqual(
+    agent.getName(Object.assign({ secureContext: one }, where)),
+    agent.getName(Object.assign({ secureContext: one }, where)));
+  assert.notStrictEqual(
+    agent.getName(Object.assign({ secureContext: one }, where)),
+    agent.getName(Object.assign({ secureContext: two }, where)));
+  agent.destroy();
+
   // A secureContext that createSecureContext() did not make is refused, not
   // ignored. Before SecureContext was a class this was the shape it returned.
   var foreign = { context: { cert: CLIENT_CERT, key: CLIENT_KEY } };

@@ -66,7 +66,10 @@ Agent.prototype.getName = function getName(options) {
     : opts.rejectUnauthorized !== undefined ? opts.rejectUnauthorized : '');
   name += ':' + (options.ca || opts.ca ? 'ca' : '');
   name += ':' + (options.cert || opts.cert ? 'cert' : '');
-  name += ':' + (options.secureContext || opts.secureContext ? 'context' : '');
+  // By identity, not presence: two contexts can hold different client
+  // certificates, and a pooled socket has already authenticated with one.
+  var context = options.secureContext || opts.secureContext;
+  name += ':' + (context ? 'context' + context._id : '');
   return name;
 };
 
