@@ -55,7 +55,7 @@ function startServer(onSecure, onError, cb) {
       rejectUnauthorized: true,
     });
     peer.on('error', onError);
-    peer.on('secureConnect', function() {
+    peer.on('secure', function() {
       onSecure(peer);
     });
   });
@@ -109,7 +109,8 @@ function handshake(makeClient) {
         client.on('error', function(err) {
           finish({ clientError: err });
         });
-        client.on('secureConnect', function() {
+        // 'secure' and not 'secureConnect', which only tls.connect() emits.
+        client.on('secure', function() {
           client.write('ping');
         });
         var reply = '';
@@ -211,12 +212,11 @@ async function testHandshakes() {
 
   // new tls.TLSSocket(socket, { secureContext }), with the certificate and key
   // as Buffers and nowhere but in the context. This is the call that upgrades
-  // a lockdownd session on a physical iOS device. `rejectUnauthorized: false`
-  // is there because a TLSSocket constructed directly verifies its peer here,
-  // which Node leaves to tls.connect, and this context has no `ca`.
+  // a lockdownd session on a physical iOS device. The context has no `ca`
+  // and need not: a TLSSocket constructed directly does not verify its peer
+  // (test-tls-bare-socket.js).
   result = await handshake(function(port) {
     return new tls.TLSSocket(net.connect(port, '127.0.0.1'), {
-      rejectUnauthorized: false,
       secureContext: tls.createSecureContext({ cert: CLIENT_CERT, key: CLIENT_KEY }),
     });
   });

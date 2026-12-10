@@ -181,11 +181,26 @@ function TLSSocket(socket, options) {
         identity: psk.identity,
       };
   }
+  // Who acts on the result of verifying the peer's certificate:
+  //  - a server socket does, here, with `rejectUnauthorized` defaulting to
+  //    true;
+  //  - a client made by tls.connect() does. connect() sets this to true after
+  //    construction, and by then has made `rejectUnauthorized` a boolean that
+  //    defaults to true;
+  //  - a client constructed directly does not, whatever `rejectUnauthorized`
+  //    says. That is Node: the check belongs to tls.connect(), and a bare
+  //    TLSSocket is how a caller upgrades a stream to a peer it has already
+  //    identified by other means, such as a paired iOS device.
+  this._verifiesPeer = !!options.isServer;
   var context = contextSettings(options);
   this._engine = new TlsEngine({
     isServer: !!options.isServer,
     servername: options.servername || options.host || '',
-    rejectUnauthorized: options.rejectUnauthorized !== false,
+    // For a client this also arms the engine's hostname check, so it is on
+    // only when asked for, which connect() does by default.
+    rejectUnauthorized: options.isServer
+      ? options.rejectUnauthorized !== false
+      : !!options.rejectUnauthorized,
     requestCert: !!options.requestCert,
     ca: context.ca,
     cert: context.cert,
@@ -270,15 +285,21 @@ TLSSocket.prototype._step = function() {
   if (this._engine.isHandshakeComplete()) {
     this._secureEstablished = true;
 
-    var verifyError = this._engine.verifyError();
-    this.authorized = !verifyError;
-    this.authorizationError = verifyError || null;
+    // A bare client leaves `authorized` false and `authorizationError` null,
+    // as Node does: nothing has judged the peer.
+    if (this._verifiesPeer) {
+      var verifyError = this._engine.verifyError();
+      this.authorized = !verifyError;
+      this.authorizationError = verifyError || null;
 
-    if (verifyError && this._tlsOptions.rejectUnauthorized !== false) {
-      var err = new Error(verifyError);
-      err.code = 'CERT_' + String(verifyError).toUpperCase().replace(/[^A-Z0-9]+/g, '_');
-      this.destroy(err);
-      return false;
+      // This runs before the held-back writes below go out, so nothing is
+      // sent to a peer that was rejected.
+      if (verifyError && this._tlsOptions.rejectUnauthorized !== false) {
+        var err = new Error(verifyError);
+        err.code = 'CERT_' + String(verifyError).toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+        this.destroy(err);
+        return false;
+      }
     }
 
     // Writes issued before the handshake finished were held back; they can go
@@ -288,7 +309,10 @@ TLSSocket.prototype._step = function() {
     for (var i = 0; i < pending.length; i++)
       this._writeNow(pending[i].chunk, pending[i].cb);
 
-    this.emit('secureConnect');
+    // 'secureConnect' is tls.connect()'s event. A server socket emits it too
+    // here, which Node's does not.
+    if (this._verifiesPeer)
+      this.emit('secureConnect');
     this.emit('secure');
   }
 
@@ -541,6 +565,9 @@ function connect() {
 
   if (!options.servername && typeof options.host === 'string')
     options.servername = options.host;
+  // Verification is on unless it is turned off, and `undefined` does not turn
+  // it off. `options` is a copy, so the caller's object is left alone.
+  options.rejectUnauthorized = options.rejectUnauthorized !== false;
 
   var socket = options.socket;
   var ownSocket = false;
@@ -568,6 +595,9 @@ function connect() {
       socket.destroy();
     throw e;
   }
+  // No handshake can have completed yet: that takes data from the socket,
+  // which arrives in a later turn.
+  tlsSock._verifiesPeer = true;
 
   if (cb)
     tlsSock.once('secureConnect', cb);
