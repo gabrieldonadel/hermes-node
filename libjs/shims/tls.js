@@ -19,6 +19,11 @@
 var net = require('net');
 var { Duplex } = require('stream');
 var { Buffer } = require('buffer');
+var {
+  ERR_INVALID_ARG_TYPE,
+  ERR_TLS_INVALID_CONTEXT,
+  ERR_TLS_INVALID_PROTOCOL_VERSION,
+} = require('internal/errors').codes;
 var binding = internalBinding('tls');
 
 var TlsEngine = binding.TlsEngine;
@@ -30,6 +35,139 @@ var CHUNK = 17 * 1024;
 
 var DEFAULT_MIN_VERSION = 'TLSv1.2';
 var DEFAULT_MAX_VERSION = 'TLSv1.3';
+
+// --- secure contexts --------------------------------------------------------
+
+/// One PEM value as the string the engine reads. Node takes a string, a
+/// Buffer, a TypedArray or a DataView here; a pairing record read from a
+/// plist carries its certificate and key as Buffers.
+function pemToString(value, name) {
+  if (typeof value === 'string')
+    return value;
+  if (ArrayBuffer.isView(value))
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+      .toString('utf8');
+  throw new ERR_INVALID_ARG_TYPE(
+    name, ['string', 'Buffer', 'TypedArray', 'DataView'], value);
+}
+
+/// `ca`: one PEM value or an array of them. Returns an array of strings, or
+/// undefined when there is none, which selects the default roots.
+function normalizeCa(value) {
+  if (value === undefined || value === null)
+    return undefined;
+  var list = Array.isArray(value) ? value : [value];
+  var out = [];
+  for (var i = 0; i < list.length; i++)
+    out.push(pemToString(list[i], 'options.ca'));
+  return out.length ? out : undefined;
+}
+
+/// `cert` or `key`: one PEM value. Node also takes an array, for a server with
+/// several identities, and `{ pem, passphrase }` objects for `key`. The engine
+/// holds one certificate and one unencrypted key, so anything it could not
+/// honour is refused here instead of being dropped. An encrypted key is
+/// recognised by its PEM text and not by a `passphrase` beside it: a
+/// passphrase given with an unencrypted key is harmless, as in Node, and an
+/// encrypted key is refused however the passphrase was spelled.
+function normalizeCredential(value, name) {
+  if (value === undefined || value === null)
+    return undefined;
+  if (Array.isArray(value)) {
+    if (value.length === 0)
+      return undefined;
+    if (value.length > 1)
+      throw new Error('tls: more than one ' + name + ' is not supported');
+    value = value[0];
+  }
+  if (name === 'key' && value !== null && typeof value === 'object' &&
+      !ArrayBuffer.isView(value) && value.pem !== undefined)
+    value = value.pem;
+  var pem = pemToString(value, 'options.' + name);
+  // "BEGIN ENCRYPTED PRIVATE KEY" (PKCS#8) or "Proc-Type: 4,ENCRYPTED".
+  if (name === 'key' && pem.indexOf('ENCRYPTED') !== -1)
+    throw new Error('tls: encrypted keys are not supported');
+  return pem;
+}
+
+function optionalString(value, name) {
+  if (value === undefined || value === null)
+    return undefined;
+  if (typeof value !== 'string')
+    throw new ERR_INVALID_ARG_TYPE(name, 'string', value);
+  return value;
+}
+
+/// `minVersion` or `maxVersion`. Any name Node knows passes; the engine then
+/// raises a minimum below TLS 1.2 to its floor and refuses such a maximum.
+function protocolVersion(value, which) {
+  if (value === undefined || value === null)
+    return undefined;
+  if (value !== 'TLSv1' && value !== 'TLSv1.1' && value !== 'TLSv1.2' &&
+      value !== 'TLSv1.3')
+    throw new ERR_TLS_INVALID_PROTOCOL_VERSION(value, which);
+  return value;
+}
+
+/// The credentials and protocol settings of a TLS connection, as
+/// tls.createSecureContext() returns them.
+///
+/// Node's SecureContext wraps a native SSL_CTX in `context`. The engine here
+/// builds its SSL_CTX per connection, so `context` is instead a frozen
+/// snapshot of the settings that the engine is constructed from. As in Node,
+/// it is taken when the context is created: changing the options object
+/// afterwards has no effect, and neither has a Buffer that is overwritten.
+/// Types and protocol names are checked here. Nothing is parsed, so malformed
+/// PEM or an unknown cipher is reported when the TLSSocket is constructed and
+/// not, as in Node, by createSecureContext().
+var contextCount = 0;
+
+function SecureContext(options) {
+  if (!(this instanceof SecureContext))
+    return new SecureContext(options);
+  if (options === undefined || options === null)
+    options = {};
+  else if (typeof options !== 'object')
+    throw new ERR_INVALID_ARG_TYPE('options', 'Object', options);
+  // Dropping it would connect with no certificate and say nothing.
+  if (options.pfx !== undefined && options.pfx !== null)
+    throw new Error('tls: pfx is not supported');
+
+  // Tells one context from another; https.Agent keys its pool on it.
+  this._id = ++contextCount;
+  this.context = Object.freeze({
+    ca: normalizeCa(options.ca),
+    cert: normalizeCredential(options.cert, 'cert'),
+    key: normalizeCredential(options.key, 'key'),
+    ciphers: optionalString(options.ciphers, 'options.ciphers'),
+    minVersion: protocolVersion(options.minVersion, 'minimum'),
+    maxVersion: protocolVersion(options.maxVersion, 'maximum'),
+  });
+}
+
+function createSecureContext(options) {
+  return new SecureContext(options);
+}
+
+/// The settings a TLSSocket's engine is built from. Node's precedence:
+/// `options.secureContext` when there is one, and then `ca`, `cert`, `key`,
+/// `ciphers`, `minVersion` and `maxVersion` beside it are ignored; otherwise
+/// a context made from those options.
+function contextSettings(options) {
+  var secureContext = options.secureContext;
+  if (!secureContext)
+    return new SecureContext(options).context;
+  // Node refuses anything that is not its own SecureContext, with this error.
+  // An object from anywhere else has no meaning to the engine, and ignoring it
+  // would connect without the caller's credentials.
+  if (!(secureContext instanceof SecureContext))
+    throw new ERR_TLS_INVALID_CONTEXT('context');
+  return secureContext.context;
+}
+
+/// Set by connect() on its own copy of the options. A caller cannot name it,
+/// so a TLSSocket constructed directly never has it.
+var kFromConnect = Symbol('kFromConnect');
 
 function TLSSocket(socket, options) {
   if (!(this instanceof TLSSocket))
@@ -55,17 +193,33 @@ function TLSSocket(socket, options) {
         identity: psk.identity,
       };
   }
+  // Who acts on the result of verifying the peer's certificate:
+  //  - a server socket does, here, with `rejectUnauthorized` defaulting to
+  //    true;
+  //  - a client made by tls.connect() does. connect() marks its options with
+  //    kFromConnect, and has made `rejectUnauthorized` a boolean that
+  //    defaults to true;
+  //  - a client constructed directly does not, whatever `rejectUnauthorized`
+  //    says. That is Node: the check belongs to tls.connect(), and a bare
+  //    TLSSocket is how a caller upgrades a stream to a peer it has already
+  //    identified by other means, such as a paired iOS device.
+  this._verifiesPeer = !!options.isServer || options[kFromConnect] === true;
+  var context = contextSettings(options);
   this._engine = new TlsEngine({
     isServer: !!options.isServer,
     servername: options.servername || options.host || '',
-    rejectUnauthorized: options.rejectUnauthorized !== false,
+    // For a client this also arms the engine's hostname check, so it is on
+    // only when asked for, which connect() does by default.
+    rejectUnauthorized: options.isServer
+      ? options.rejectUnauthorized !== false
+      : !!options.rejectUnauthorized,
     requestCert: !!options.requestCert,
-    ca: options.ca,
-    cert: options.cert,
-    key: options.key,
-    minVersion: options.minVersion,
-    maxVersion: options.maxVersion,
-    ciphers: options.ciphers,
+    ca: context.ca,
+    cert: context.cert,
+    key: context.key,
+    minVersion: context.minVersion,
+    maxVersion: context.maxVersion,
+    ciphers: context.ciphers,
     psk: psk ? psk.psk : undefined,
     pskIdentity: psk ? psk.identity : undefined,
   });
@@ -143,15 +297,21 @@ TLSSocket.prototype._step = function() {
   if (this._engine.isHandshakeComplete()) {
     this._secureEstablished = true;
 
-    var verifyError = this._engine.verifyError();
-    this.authorized = !verifyError;
-    this.authorizationError = verifyError || null;
+    // A bare client leaves `authorized` false and `authorizationError` null,
+    // as Node does: nothing has judged the peer.
+    if (this._verifiesPeer) {
+      var verifyError = this._engine.verifyError();
+      this.authorized = !verifyError;
+      this.authorizationError = verifyError || null;
 
-    if (verifyError && this._tlsOptions.rejectUnauthorized !== false) {
-      var err = new Error(verifyError);
-      err.code = 'CERT_' + String(verifyError).toUpperCase().replace(/[^A-Z0-9]+/g, '_');
-      this.destroy(err);
-      return false;
+      // This runs before the held-back writes below go out, so nothing is
+      // sent to a peer that was rejected.
+      if (verifyError && this._tlsOptions.rejectUnauthorized !== false) {
+        var err = new Error(verifyError);
+        err.code = 'CERT_' + String(verifyError).toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+        this.destroy(err);
+        return false;
+      }
     }
 
     // Writes issued before the handshake finished were held back; they can go
@@ -161,7 +321,10 @@ TLSSocket.prototype._step = function() {
     for (var i = 0; i < pending.length; i++)
       this._writeNow(pending[i].chunk, pending[i].cb);
 
-    this.emit('secureConnect');
+    // 'secureConnect' is tls.connect()'s event. A server socket emits it too
+    // here, which Node's does not.
+    if (this._verifiesPeer)
+      this.emit('secureConnect');
     this.emit('secure');
   }
 
@@ -414,6 +577,10 @@ function connect() {
 
   if (!options.servername && typeof options.host === 'string')
     options.servername = options.host;
+  // Verification is on unless it is turned off, and `undefined` does not turn
+  // it off. `options` is a copy, so the caller's object is left alone.
+  options.rejectUnauthorized = options.rejectUnauthorized !== false;
+  options[kFromConnect] = true;
 
   var socket = options.socket;
   var ownSocket = false;
@@ -457,12 +624,6 @@ function connect() {
   return tlsSock;
 }
 
-function createSecureContext(options) {
-  // The engine takes its configuration directly, so a context is just the
-  // options carried to the point of use. Shape matches what callers read.
-  return { context: options || {}, options: options || {} };
-}
-
 function notImplemented(what) {
   return function() {
     throw new Error('tls: ' + what + ' is not implemented');
@@ -472,6 +633,7 @@ function notImplemented(what) {
 module.exports = {
   TLSSocket: TLSSocket,
   connect: connect,
+  SecureContext: SecureContext,
   createSecureContext: createSecureContext,
   // Server-side TLS is deliberately out of scope: nothing in this runtime's
   // intended use terminates TLS.
