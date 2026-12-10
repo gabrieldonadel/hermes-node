@@ -26,8 +26,9 @@ function Agent(options) {
   http.Agent.call(this, options);
   this.defaultPort = 443;
   this.protocol = 'https:';
-  // Carried through to tls.connect so `ca`, `cert`, `key` and
-  // `rejectUnauthorized` set on the agent apply to every connection it makes.
+  // Carried through to tls.connect so `secureContext`, `ca`, `cert`, `key`
+  // and `rejectUnauthorized` set on the agent apply to every connection it
+  // makes.
   // eas-shared constructs `new https.Agent({ ca })` once and reuses it.
   this._tlsOptions = options;
 }
@@ -65,6 +66,7 @@ Agent.prototype.getName = function getName(options) {
     : opts.rejectUnauthorized !== undefined ? opts.rejectUnauthorized : '');
   name += ':' + (options.ca || opts.ca ? 'ca' : '');
   name += ':' + (options.cert || opts.cert ? 'cert' : '');
+  name += ':' + (options.secureContext || opts.secureContext ? 'context' : '');
   return name;
 };
 
@@ -119,7 +121,7 @@ function request(a, b, c) {
   // A caller that passes TLS material without an agent gets an agent built
   // for it, rather than silently connecting under the default roots.
   if (options.agent === undefined && !options._defaultAgent) {
-    if (options.ca || options.cert || options.key ||
+    if (options.secureContext || options.ca || options.cert || options.key ||
         options.rejectUnauthorized !== undefined ||
         options.servername) {
       options.agent = new Agent(options);
