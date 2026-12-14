@@ -109,11 +109,12 @@ These are JS files we created to replace Node internals that can't load in Herme
 
 ## Vendored File Modifications
 
-One vendored Node.js file (`libjs-node/`) is modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
+Two vendored Node.js files (`libjs-node/`) are modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
 
 | File | Change |
 |------|--------|
 | `libjs-node/fs.js` | `require('internal/blob')` moved from the top of the module into `openAsBlob()`, its only user, so that `require('fs')` does not load the Blob implementation. Marked with a `hermes-node:` comment |
+| `libjs-node/internal/util.js` | `SideEffectFreeRegExpPrototypeExec`, `SideEffectFreeRegExpPrototypeSymbolReplace` and `SideEffectFreeRegExpPrototypeSymbolSplit` no longer take `RegExp` from `vm.runInNewContext('this')`. Hermes has one realm, so that was the global `RegExp` anyway, and an embedded runtime has no compiler for `vm` (`lib/runtime/compile_stub.cpp`): releasing a stream reader's lock threw there. They use the primordials, on a regular expression whose own properties (`exec`, `flags`, `source`, `global` and the other flags) shadow `RegExp.prototype`. `exec` is the builtin itself (`primordials.RegExpPrototypeExecBuiltin`), which keeps Hermes' fast replace path. No `constructor` is needed: Hermes' split has no species constructor. Two differences from Node's second realm remain: a replace or split updates the legacy static properties of the one `RegExp` (`RegExp.$1`, `RegExp.lastMatch`), and split returns an array of this realm, so a changed `Array.prototype` shows on it. Marked with a `hermes-node:` comment. Test: `test/embed/embed-no-compiler.js` |
 
 ---
 

@@ -22,7 +22,9 @@ const {
   Promise,
   ReflectApply,
   ReflectConstruct,
+  RegExp,
   RegExpPrototypeExec,
+  RegExpPrototypeExecBuiltin,
   RegExpPrototypeGetDotAll,
   RegExpPrototypeGetGlobal,
   RegExpPrototypeGetHasIndices,
@@ -31,6 +33,8 @@ const {
   RegExpPrototypeGetSource,
   RegExpPrototypeGetSticky,
   RegExpPrototypeGetUnicode,
+  RegExpPrototypeSymbolReplace,
+  RegExpPrototypeSymbolSplit,
   SafeMap,
   SafeSet,
   SafeWeakMap,
@@ -43,8 +47,6 @@ const {
   Symbol,
   SymbolFor,
   SymbolPrototypeGetDescription,
-  SymbolReplace,
-  SymbolSplit,
 } = primordials;
 
 const {
@@ -754,9 +756,36 @@ function getInternalGlobal() {
   return internalGlobal;
 }
 
+// hermes-node: Node takes the RegExp of that second realm for the three
+// helpers below, so that a script's changes to RegExp.prototype cannot reach
+// them. Hermes has one realm, where runInNewContext('this') is the global
+// object, and the embedded runtime has no compiler for vm to use. They use
+// the intrinsics that the primordials captured at startup instead, on a
+// regular expression whose own properties shadow what Hermes' replace and
+// split look up on RegExp.prototype. `exec` is the builtin itself: Hermes
+// takes its fast path for a regular expression whose exec is that function.
+// Hermes' split has no species constructor (it copies the expression
+// internally), so `constructor` needs no shadow.
+function createHardenedRegExp(source, flags) {
+  const regex = new RegExp(source, flags);
+  const constant = (value) => ({ __proto__: null, value });
+  return ObjectDefineProperties(regex, {
+    __proto__: null,
+    exec: constant(RegExpPrototypeExecBuiltin),
+    flags: constant(flags),
+    source: constant(source),
+    dotAll: constant(RegExpPrototypeGetDotAll(regex)),
+    global: constant(RegExpPrototypeGetGlobal(regex)),
+    hasIndices: constant(RegExpPrototypeGetHasIndices(regex)),
+    ignoreCase: constant(RegExpPrototypeGetIgnoreCase(regex)),
+    multiline: constant(RegExpPrototypeGetMultiline(regex)),
+    sticky: constant(RegExpPrototypeGetSticky(regex)),
+    unicode: constant(RegExpPrototypeGetUnicode(regex)),
+  });
+}
+
 function SideEffectFreeRegExpPrototypeExec(regex, string) {
-  const { RegExp: RegExpFromAnotherRealm } = getInternalGlobal();
-  return FunctionPrototypeCall(RegExpFromAnotherRealm.prototype.exec, regex, string);
+  return RegExpPrototypeExec(regex, string);
 }
 
 const crossRealmRegexes = new SafeWeakMap();
@@ -773,18 +802,17 @@ function getCrossRealmRegex(regex) {
   if (RegExpPrototypeGetUnicode(regex)) flagString += 'u';
   if (RegExpPrototypeGetSticky(regex)) flagString += 'y';
 
-  const { RegExp: RegExpFromAnotherRealm } = getInternalGlobal();
-  const crossRealmRegex = new RegExpFromAnotherRealm(RegExpPrototypeGetSource(regex), flagString);
+  const crossRealmRegex = createHardenedRegExp(RegExpPrototypeGetSource(regex), flagString);
   crossRealmRegexes.set(regex, crossRealmRegex);
   return crossRealmRegex;
 }
 
 function SideEffectFreeRegExpPrototypeSymbolReplace(regex, string, replacement) {
-  return getCrossRealmRegex(regex)[SymbolReplace](string, replacement);
+  return RegExpPrototypeSymbolReplace(getCrossRealmRegex(regex), string, replacement);
 }
 
 function SideEffectFreeRegExpPrototypeSymbolSplit(regex, string, limit = undefined) {
-  return getCrossRealmRegex(regex)[SymbolSplit](string, limit);
+  return RegExpPrototypeSymbolSplit(getCrossRealmRegex(regex), string, limit);
 }
 
 /**

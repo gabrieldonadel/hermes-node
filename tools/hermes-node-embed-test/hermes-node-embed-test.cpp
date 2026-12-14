@@ -22,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -102,8 +103,16 @@ class HostQueue {
 } // namespace
 
 int main(int argc, char **argv) {
+  // --globals installs Node's globals, as a host that runs a Node program on
+  // its runtime does. Without it the runtime gets `process` only.
+  bool installGlobals = false;
+  if (argc >= 2 && std::strcmp(argv[1], "--globals") == 0) {
+    installGlobals = true;
+    --argc;
+    ++argv;
+  }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <script.js>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--globals] <script.js>\n", argv[0]);
     return 2;
   }
   std::ifstream in(argv[1]);
@@ -187,7 +196,7 @@ int main(int argc, char **argv) {
 
   HermesNodeInstanceConfig config;
   config.argv = {"hermes-node-embed-test", argv[1]};
-  config.installGlobals = false;
+  config.installGlobals = installGlobals;
   config.setupStdio = true;
 
   auto embedder = HermesNodeEmbedder::attach(*rt, config, host);

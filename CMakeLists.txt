@@ -145,6 +145,7 @@ set(LLVH_LIT_ARGS "-sv")
 set(HERMES_NODE_LIT_PARAMS
   hermes_node=${HERMES_TOOLS_OUTPUT_DIR}/hermes-node
   hermes_node_embed_test=${HERMES_TOOLS_OUTPUT_DIR}/hermes-node-embed-test
+  hermes_node_embed_nocompile_test=${HERMES_TOOLS_OUTPUT_DIR}/hermes-node-embed-nocompile-test
   hermes=${HERMES_TOOLS_OUTPUT_DIR}/hermes
   FileCheck=${HERMES_TOOLS_OUTPUT_DIR}/FileCheck
   not=${HERMES_TOOLS_OUTPUT_DIR}/not
@@ -165,7 +166,8 @@ set(HERMES_NODE_LIT_PARAMS
 add_lit_testsuite(check-hermes-node-js "Running hermes-node JS tests"
   ${CMAKE_CURRENT_SOURCE_DIR}/test
   PARAMS ${HERMES_NODE_LIT_PARAMS}
-  DEPENDS hermes hermes-node hermes-node-embed-test hello_addon hermes-node-kit
+  DEPENDS hermes hermes-node hermes-node-embed-test
+          hermes-node-embed-nocompile-test hello_addon hermes-node-kit
 )
 
 # Unit tests (GTest, discovered and run by Lit)
