@@ -291,6 +291,18 @@ intrinsicNames.forEach(function(name) {
   copyPrototype(original.prototype, primordials, name + 'Prototype');
 });
 
+// ArrayBuffer.prototype.transfer is not in Hermes. The WHATWG byte streams
+// take ownership of a chunk with it, so the buffer binding provides it. Only
+// the primordial is defined: ArrayBuffer.prototype is left as the engine has
+// it. The binding is looked up when called, because the loader installs
+// internalBinding after this file runs.
+if (primordials.ArrayBufferPrototypeTransfer === undefined) {
+  primordials.ArrayBufferPrototypeTransfer = function(buffer, newLength) {
+    return globalThis.internalBinding('buffer')
+      .transferArrayBuffer(buffer, newLength);
+  };
+}
+
 // Promise needs bound static methods (e.g. Promise.all needs `this === Promise`).
 ['Promise'].forEach(function(name) {
   var original = globalThis[name];

@@ -93,11 +93,15 @@ These are JS files we created to replace Node internals that can't load in Herme
 | `libjs/shims/internal/v8/startup_snapshot.js` | `internal/v8/startup_snapshot` | `isBuildingSnapshot()` returns false; all snapshot functions are stubs |
 | `libjs/shims/internal/abort_controller.js` | `internal/abort_controller` | Minimal implementation using EventEmitter (original needs event_target + webidl + js_transferable chain) |
 | `libjs/shims/internal/event_target.js` | `internal/event_target` | Exports `kWeakHandler`, `kResistStopPropagation` symbols and minimal stubs (original needs `internalBinding('performance')`) |
-| `libjs/shims/internal/blob.js` | `internal/blob` | Stub: `createBlobFromFilePath` throws, `isBlob` returns false |
+| `libjs/shims/internal/hermes/blob.js` | `internalBinding('blob')` | The binding Node's `internal/blob` is written against, in JavaScript: a Blob's parts are Uint8Arrays. `createBlobFromFilePath` (`fs.openAsBlob`) throws |
+| `libjs/shims/internal/hermes/messaging.js` | `internalBinding('messaging')` | `DOMException` only (Node's `internal/per_context/domexception.js` without the transfer hooks); there are no message ports |
+| `libjs/shims/internal/hermes/web_globals.js` | `internal/bootstrap/web/exposed-*.js` | Defines `DOMException`, the WHATWG streams, `Blob`, `File` and `crypto` as globals that load their module when first read |
+| `libjs/shims/internal/crypto/webcrypto.js` | `internal/crypto/webcrypto` | Web Crypto on the binding `libjs/shims/crypto.js` uses (the original needs Node's `KeyObjectHandle` and `*Job` classes). The file's header lists what is implemented |
+| `libjs/shims/internal/worker/io.js` | `internal/worker/io` | `MessageChannel` throws: no worker threads. The WHATWG streams take it from here to transfer a stream |
 | `libjs/shims/internal/url.js` | `internal/url` | Minimal: `toPathIfFileURL`, `pathToFileURL`, `fileURLToPath`, `isURL` |
 | `libjs/shims/internal/process/permission.js` | `internal/process/permission` | Stub: `isEnabled()` returns false, `has()` returns true |
 | `libjs/shims/internal/readline/interface.js` | `internal/readline/interface` | Stub (original chain: readline -> repl/history -> os -> credentials). fs/promises uses Interface only for `FileHandle.readLines()` |
-| `libjs/shims/internal/worker/js_transferable.js` | `internal/worker/js_transferable` | Stub (original needs `internalBinding('messaging')`). Provides Symbol-based kDeserialize/kTransfer/kTransferList and no-op markTransferMode |
+| `libjs/shims/internal/worker/js_transferable.js` | `internal/worker/js_transferable` | Stub (original needs `internalBinding('messaging')`). Provides Symbol-based kClone/kDeserialize/kTransfer/kTransferList, a no-op markTransferMode and a `structuredClone` that throws |
 
 ## Vendored File Modifications
 

@@ -2,18 +2,19 @@
 
 // fetch(), Headers, Request and Response for hermes-node.
 //
-// Node implements these with undici on top of WHATWG streams, Blob and
-// structuredClone, which hermes-node does not have yet. This is a smaller
-// implementation on top of the http/https/zlib modules that covers the common
-// surface: request bodies (string, Buffer/TypedArray/ArrayBuffer/DataView,
-// URLSearchParams, Node readable streams), headers, redirects, gzip/deflate/br
-// decoding, AbortSignal, and response bodies via text()/json()/arrayBuffer()/
-// bytes().
+// Node implements these with undici. This is a smaller implementation on top
+// of the http/https/zlib modules that covers the common surface: request
+// bodies (string, Buffer/TypedArray/ArrayBuffer/DataView, URLSearchParams,
+// Blob, WHATWG ReadableStream, Node readable streams), headers, redirects,
+// gzip/deflate/br decoding, AbortSignal, and response bodies via text()/
+// json()/arrayBuffer()/bytes()/blob().
 //
 // Differences from Node:
 // - Response.body (and Request.body) is a Node Readable, not a WHATWG
-//   ReadableStream. It is async-iterable either way.
-// - blob() and formData() are not supported (no Blob/FormData yet).
+//   ReadableStream. It is async-iterable either way, and Readable.toWeb()
+//   converts it. A ReadableStream given as a body is read through
+//   Readable.fromWeb().
+// - formData() is not supported (no FormData yet).
 // - No HTTP/2, no data:/file: URLs, no CORS/mode/credentials semantics.
 
 const { Readable } = require('stream');
@@ -152,6 +153,45 @@ function isAbortSignal(value) {
   );
 }
 
+// Blob and the WHATWG streams are loaded when first used, so a body is
+// recognized by shape before the module that defines its class is required.
+function isBlobLike(value) {
+  return (
+    typeof value === 'object' &&
+    typeof value.size === 'number' &&
+    typeof value.stream === 'function' &&
+    typeof value.arrayBuffer === 'function'
+  );
+}
+
+function isReadableStreamLike(value) {
+  return (
+    typeof value === 'object' &&
+    typeof value.getReader === 'function' &&
+    typeof value.pipeThrough === 'function' &&
+    typeof value.tee === 'function'
+  );
+}
+
+/// The bytes of a Blob. internalBinding('blob') (internal/hermes/blob) holds
+/// them in memory and its reader calls back before pull() returns, so they can
+/// be collected without waiting and sent with a Content-Length.
+function blobBytes(blob) {
+  const reader = blob[require('internal/blob').kHandle].getReader();
+  const buffers = [];
+  let done = false;
+  while (!done) {
+    reader.pull((status, buffer) => {
+      if (status > 0) {
+        buffers.push(buffer);
+      } else {
+        done = true;
+      }
+    });
+  }
+  return Buffer.from(internalBinding('blob').concat(buffers));
+}
+
 /// Turns a BodyInit into { body: Buffer | Readable | null, contentType }.
 function extractBody(init) {
   if (init == null) {
@@ -177,6 +217,15 @@ function extractBody(init) {
   }
   if (init instanceof ArrayBuffer) {
     return { body: Buffer.from(init), contentType: null };
+  }
+  if (isBlobLike(init) && require('internal/blob').isBlob(init)) {
+    return { body: blobBytes(init), contentType: init.type || null };
+  }
+  if (isReadableStreamLike(init)) {
+    if (init.locked) {
+      throw new TypeError('Response body object should not be disturbed or locked');
+    }
+    return { body: Readable.fromWeb(init), contentType: null };
   }
   if (init instanceof Readable || typeof init[Symbol.asyncIterator] === 'function') {
     return { body: init instanceof Readable ? init : Readable.from(init), contentType: null };
@@ -238,7 +287,9 @@ class Body {
   }
 
   async blob() {
-    throw new TypeError('Body.blob() is not supported in hermes-node');
+    const buf = await consume(this, this[kStream]);
+    const { Blob } = require('internal/blob');
+    return new Blob([buf], { type: this.headers.get('content-type') || '' });
   }
 
   async formData() {

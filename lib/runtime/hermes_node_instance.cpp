@@ -644,6 +644,14 @@ bool HermesNodeInstance::Impl::bootstrap(
     }
   }
 
+  // Define the globals that load their module when first read: DOMException,
+  // the WHATWG streams, Blob, File and crypto.
+  if (ok && config.installGlobals) {
+    napi_value webGlobals;
+    loader.require(env, "internal/hermes/web_globals", &webGlobals);
+    printAndClearException(env);
+  }
+
   // Initialize debuglog.
   if (ok) {
     napi_value debuglogModule;

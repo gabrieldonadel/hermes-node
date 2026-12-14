@@ -1118,6 +1118,69 @@ static napi_value copyArrayBufferCb(napi_env env, napi_callback_info info) {
 }
 
 // ---------------------------------------------------------------------------
+// Callbacks: transferArrayBuffer
+// ---------------------------------------------------------------------------
+
+// transferArrayBuffer(buffer[, newLength]) -> ArrayBuffer
+//
+// ArrayBuffer.prototype.transfer, which Hermes does not have and the WHATWG
+// byte streams need: the result holds the bytes and `buffer` is detached.
+// Hermes cannot move a buffer's storage to another object, so the bytes are
+// copied.
+static napi_value transferArrayBufferCb(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+  bool isArrayBuffer = false;
+  if (argc < 1 ||
+      napi_is_arraybuffer(env, argv[0], &isArrayBuffer) != napi_ok ||
+      !isArrayBuffer) {
+    napi_throw_type_error(
+        env, nullptr, "transfer called on a non ArrayBuffer object");
+    return nullptr;
+  }
+  bool detached = false;
+  napi_is_detached_arraybuffer(env, argv[0], &detached);
+  if (detached) {
+    napi_throw_type_error(
+        env, nullptr, "Cannot transfer a detached ArrayBuffer");
+    return nullptr;
+  }
+
+  void *srcData = nullptr;
+  size_t srcLen = 0;
+  napi_get_arraybuffer_info(env, argv[0], &srcData, &srcLen);
+
+  size_t newLen = srcLen;
+  napi_valuetype lenType = napi_undefined;
+  if (argc >= 2)
+    napi_typeof(env, argv[1], &lenType);
+  if (lenType != napi_undefined) {
+    double requested = 0;
+    if (napi_get_value_double(env, argv[1], &requested) != napi_ok ||
+        !(requested >= 0) || requested > static_cast<double>(kMaxLength)) {
+      napi_throw_range_error(env, nullptr, "Invalid ArrayBuffer length");
+      return nullptr;
+    }
+    newLen = static_cast<size_t>(requested);
+  }
+
+  void *dstData = nullptr;
+  napi_value result;
+  if (napi_create_arraybuffer(env, newLen, &dstData, &result) != napi_ok)
+    return nullptr;
+  size_t copied = std::min(srcLen, newLen);
+  if (copied != 0)
+    std::memcpy(dstData, srcData, copied);
+  if (newLen > copied)
+    std::memset(static_cast<uint8_t *>(dstData) + copied, 0, newLen - copied);
+
+  napi_detach_arraybuffer(env, argv[0]);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // Callbacks: createUnsafeArrayBuffer
 // ---------------------------------------------------------------------------
 
@@ -1593,6 +1656,7 @@ napi_value initBufferBinding(napi_env env, napi_value exports) {
 
   // ArrayBuffer utilities.
   SET_FN("copyArrayBuffer", copyArrayBufferCb);
+  SET_FN("transferArrayBuffer", transferArrayBufferCb);
   SET_FN("createUnsafeArrayBuffer", createUnsafeArrayBufferCb);
 
   // String slice methods (called as methods on Buffer via this).

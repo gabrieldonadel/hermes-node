@@ -1,7 +1,8 @@
 // Copyright (c) Tzvetan Mikov.
 // Minimal crypto shim: Hash and Hmac (every OpenSSL digest), randomness,
 // timingSafeEqual, HKDF, asymmetric keys (KeyObject, one-shot sign/verify,
-// diffieHellman) and ciphers (createCipheriv/createDecipheriv).
+// diffieHellman), ciphers (createCipheriv/createDecipheriv) and Web Crypto
+// (webcrypto, subtle, getRandomValues: internal/crypto/webcrypto).
 
 'use strict';
 
@@ -606,3 +607,32 @@ module.exports = {
   randomUUID,
   constants: {},
 };
+
+// Web Crypto is loaded when it is first used.
+function lazyWebCrypto() {
+  return require('internal/crypto/webcrypto');
+}
+
+Object.defineProperties(module.exports, {
+  webcrypto: {
+    __proto__: null,
+    configurable: false,
+    enumerable: true,
+    get: function() { return lazyWebCrypto().crypto; },
+    set: undefined,
+  },
+  subtle: {
+    __proto__: null,
+    configurable: false,
+    enumerable: true,
+    get: function() { return lazyWebCrypto().crypto.subtle; },
+    set: undefined,
+  },
+  getRandomValues: {
+    __proto__: null,
+    configurable: false,
+    enumerable: true,
+    get: function() { return lazyWebCrypto().getRandomValues; },
+    set: undefined,
+  },
+});
