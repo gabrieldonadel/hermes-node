@@ -12,8 +12,7 @@
 // Differences from Node:
 // - Response.body (and Request.body) is a Node Readable, not a WHATWG
 //   ReadableStream. It is async-iterable either way, and Readable.toWeb()
-//   converts it. A ReadableStream given as a body is read through
-//   Readable.fromWeb().
+//   converts it. A ReadableStream given as a body is read with its reader.
 // - formData() is not supported (no FormData yet).
 // - No HTTP/2, no data:/file: URLs, no CORS/mode/credentials semantics.
 
@@ -192,6 +191,33 @@ function blobBytes(blob) {
   return Buffer.from(internalBinding('blob').concat(buffers));
 }
 
+/// The chunks of a WHATWG ReadableStream body. The stream is locked when the
+/// body is first read, not when it is given, and a chunk that is not a
+/// Uint8Array fails the read, as in Node.
+async function* webStreamBytes(stream) {
+  const reader = stream.getReader();
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        return;
+      }
+      if (!(value instanceof Uint8Array)) {
+        throw new TypeError('Received non-Uint8Array chunk');
+      }
+      yield value;
+    }
+  } finally {
+    if (!finished) {
+      // The body was dropped or failed part way: the source is told so.
+      reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+}
+
 /// Turns a BodyInit into { body: Buffer | Readable | null, contentType }.
 function extractBody(init) {
   if (init == null) {
@@ -222,10 +248,10 @@ function extractBody(init) {
     return { body: blobBytes(init), contentType: init.type || null };
   }
   if (isReadableStreamLike(init)) {
-    if (init.locked) {
+    if (init.locked || require('stream').isDisturbed(init)) {
       throw new TypeError('Response body object should not be disturbed or locked');
     }
-    return { body: Readable.fromWeb(init), contentType: null };
+    return { body: Readable.from(webStreamBytes(init)), contentType: null };
   }
   if (init instanceof Readable || typeof init[Symbol.asyncIterator] === 'function') {
     return { body: init instanceof Readable ? init : Readable.from(init), contentType: null };
@@ -532,7 +558,13 @@ function fetch(input, init = undefined) {
       if (!('accept-language' in outgoing)) {
         outgoing['accept-language'] = '*';
       }
-      if (!('accept-encoding' in outgoing)) {
+      if ('range' in outgoing) {
+        // A coded partial body cannot be put back together, so a Range request
+        // asks for the bytes as they are (Fetch, HTTP-network-or-cache fetch).
+        // Like Node, a caller's own Accept-Encoding is kept in front of it.
+        outgoing['accept-encoding'] =
+          'accept-encoding' in outgoing ? `${outgoing['accept-encoding']}, identity` : 'identity';
+      } else if (!('accept-encoding' in outgoing)) {
         outgoing['accept-encoding'] = 'gzip, deflate, br';
       }
       if (!('user-agent' in outgoing)) {
