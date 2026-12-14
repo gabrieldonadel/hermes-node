@@ -540,6 +540,12 @@ primordials.hardenRegExp = function hardenRegExp(pattern) {
   return pattern;
 };
 
+// RegExp.prototype.exec itself, where RegExpPrototypeExec is the uncurried
+// form of it. internal/util puts it on a regular expression as an own
+// property: Hermes' replace takes its fast path only when the `exec` it finds
+// is this function.
+primordials.RegExpPrototypeExecBuiltin = RegExp.prototype.exec;
+
 // ---------------------------------------------------------------------------
 // SafeStringPrototypeSearch
 // ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ const {
   ReflectConstruct,
   RegExp,
   RegExpPrototypeExec,
+  RegExpPrototypeExecBuiltin,
   RegExpPrototypeGetDotAll,
   RegExpPrototypeGetGlobal,
   RegExpPrototypeGetHasIndices,
@@ -46,7 +47,6 @@ const {
   Symbol,
   SymbolFor,
   SymbolPrototypeGetDescription,
-  SymbolSpecies,
 } = primordials;
 
 const {
@@ -757,32 +757,21 @@ function getInternalGlobal() {
 }
 
 // hermes-node: Node takes the RegExp of that second realm for the three
-// helpers below, so that a script's changes to RegExp.prototype
-// cannot reach them. Hermes has one realm, where runInNewContext('this') is
-// the global object, and the embedded runtime has no compiler for vm to use.
-// They use the intrinsics that the primordials captured at startup instead,
-// on a regular expression whose own properties shadow what replace and split
-// look up on RegExp.prototype.
-function hardenedRegExpExec(string) {
-  return RegExpPrototypeExec(this, string);
-}
-
-// What split reads as regex.constructor[Symbol.species]: it makes the
-// expression that does the splitting, from the first one and its flags.
-const hardenedRegExpConstructor = {
-  __proto__: null,
-  [SymbolSpecies]: function(regex, flags) {
-    return createHardenedRegExp(RegExpPrototypeGetSource(regex), flags);
-  },
-};
-
+// helpers below, so that a script's changes to RegExp.prototype cannot reach
+// them. Hermes has one realm, where runInNewContext('this') is the global
+// object, and the embedded runtime has no compiler for vm to use. They use
+// the intrinsics that the primordials captured at startup instead, on a
+// regular expression whose own properties shadow what Hermes' replace and
+// split look up on RegExp.prototype. `exec` is the builtin itself: Hermes
+// takes its fast path for a regular expression whose exec is that function.
+// Hermes' split has no species constructor (it copies the expression
+// internally), so `constructor` needs no shadow.
 function createHardenedRegExp(source, flags) {
   const regex = new RegExp(source, flags);
   const constant = (value) => ({ __proto__: null, value });
   return ObjectDefineProperties(regex, {
     __proto__: null,
-    constructor: constant(hardenedRegExpConstructor),
-    exec: constant(hardenedRegExpExec),
+    exec: constant(RegExpPrototypeExecBuiltin),
     flags: constant(flags),
     source: constant(source),
     dotAll: constant(RegExpPrototypeGetDotAll(regex)),
