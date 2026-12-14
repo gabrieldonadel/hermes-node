@@ -12,6 +12,7 @@ const {
   ArrayBufferPrototypeSlice,
   ArrayPrototypePush,
   SafeMap,
+  SafeWeakMap,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteLength,
   TypedArrayPrototypeGetByteOffset,
@@ -20,20 +21,23 @@ const {
   Uint8Array,
 } = primordials;
 
-class BlobReader {
-  constructor(parts) {
-    this.parts = parts;
-    this.index = 0;
-  }
+// BlobHandle -> its parts, and BlobReader -> { parts, index }. Blob keeps its
+// handle under a symbol that scripts can find, so neither object has the
+// parts as a property: with them a script could rewrite the bytes of a Blob
+// and of every Blob sliced from it.
+const kParts = new SafeWeakMap();
+const kReaders = new SafeWeakMap();
 
+class BlobReader {
   // callback(status, buffer): 1 with the next part as an ArrayBuffer of its
   // own, 0 at the end. Nothing here can fail, so status is never negative.
   pull(callback) {
-    if (this.index >= this.parts.length) {
+    const state = kReaders.get(this);
+    if (state.index >= state.parts.length) {
       callback(0);
       return;
     }
-    const part = this.parts[this.index++];
+    const part = state.parts[state.index++];
     const offset = TypedArrayPrototypeGetByteOffset(part);
     callback(1, ArrayBufferPrototypeSlice(
       TypedArrayPrototypeGetBuffer(part),
@@ -43,19 +47,18 @@ class BlobReader {
 }
 
 class BlobHandle {
-  constructor(parts) {
-    this.parts = parts;
-  }
-
   getReader() {
-    return new BlobReader(this.parts);
+    const reader = new BlobReader();
+    kReaders.set(reader, { parts: kParts.get(this), index: 0 });
+    return reader;
   }
 
   slice(start, end) {
+    const own = kParts.get(this);
     const parts = [];
     let position = 0;
-    for (let i = 0; i < this.parts.length && position < end; i++) {
-      const part = this.parts[i];
+    for (let i = 0; i < own.length && position < end; i++) {
+      const part = own[i];
       const length = TypedArrayPrototypeGetByteLength(part);
       const from = start > position ? start - position : 0;
       const to = end - position < length ? end - position : length;
@@ -63,8 +66,14 @@ class BlobHandle {
         ArrayPrototypePush(parts, TypedArrayPrototypeSubarray(part, from, to));
       position += length;
     }
-    return new BlobHandle(parts);
+    return createHandle(parts);
   }
+}
+
+function createHandle(parts) {
+  const handle = new BlobHandle();
+  kParts.set(handle, parts);
+  return handle;
 }
 
 // sources: Uint8Arrays that the caller has already copied, and the handles of
@@ -73,14 +82,15 @@ function createBlob(sources, length) {
   const parts = [];
   for (let i = 0; i < sources.length; i++) {
     const source = sources[i];
-    if (source instanceof BlobHandle) {
-      for (let j = 0; j < source.parts.length; j++)
-        ArrayPrototypePush(parts, source.parts[j]);
+    const sourceParts = kParts.get(source);
+    if (sourceParts !== undefined) {
+      for (let j = 0; j < sourceParts.length; j++)
+        ArrayPrototypePush(parts, sourceParts[j]);
     } else if (TypedArrayPrototypeGetByteLength(source) !== 0) {
       ArrayPrototypePush(parts, source);
     }
   }
-  return new BlobHandle(parts);
+  return createHandle(parts);
 }
 
 // buffers: ArrayBuffers and ArrayBufferViews. Returns one ArrayBuffer.

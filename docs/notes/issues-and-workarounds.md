@@ -97,9 +97,9 @@ These are JS files we created to replace Node internals that can't load in Herme
 | `libjs/shims/internal/v8/startup_snapshot.js` | `internal/v8/startup_snapshot` | `isBuildingSnapshot()` returns false; all snapshot functions are stubs |
 | `libjs/shims/internal/abort_controller.js` | `internal/abort_controller` | Minimal implementation using EventEmitter (original needs event_target + webidl + js_transferable chain) |
 | `libjs/shims/internal/event_target.js` | `internal/event_target` | Exports `kWeakHandler`, `kResistStopPropagation` symbols and minimal stubs (original needs `internalBinding('performance')`) |
-| `libjs/shims/internal/hermes/blob.js` | `internalBinding('blob')` | The binding Node's `internal/blob` is written against, in JavaScript: a Blob's parts are Uint8Arrays. `createBlobFromFilePath` (`fs.openAsBlob`) throws |
+| `libjs/shims/internal/hermes/blob.js` | `internalBinding('blob')` | The binding Node's `internal/blob` is written against, in JavaScript: a Blob's parts are Uint8Arrays, kept in a WeakMap that only the module has. `createBlobFromFilePath` (`fs.openAsBlob`) throws |
 | `libjs/shims/internal/hermes/messaging.js` | `internalBinding('messaging')` | `DOMException` only (Node's `internal/per_context/domexception.js` without the transfer hooks); there are no message ports |
-| `libjs/shims/internal/hermes/web_globals.js` | `internal/bootstrap/web/exposed-*.js` | Defines `DOMException`, the WHATWG streams, `Blob`, `File` and `crypto` as globals that load their module when first read |
+| `libjs/shims/internal/hermes/web_globals.js` | `internal/bootstrap/web/exposed-*.js` | Defines `DOMException`, the WHATWG streams, `Blob`, `File` and `crypto` as globals that load their module when first read. Except `crypto` they are replaceable: an accessor until first read or assigned (Hermes has no lazy data properties), then the writable data property they are in Node |
 | `libjs/shims/internal/crypto/webcrypto.js` | `internal/crypto/webcrypto` | Web Crypto on the binding `libjs/shims/crypto.js` uses (the original needs Node's `KeyObjectHandle` and `*Job` classes). The file's header lists what is implemented |
 | `libjs/shims/internal/worker/io.js` | `internal/worker/io` | `MessageChannel` throws: no worker threads. The WHATWG streams take it from here to transfer a stream |
 | `libjs/shims/internal/url.js` | `internal/url` | Minimal: `toPathIfFileURL`, `pathToFileURL`, `fileURLToPath`, `isURL` |
@@ -109,7 +109,11 @@ These are JS files we created to replace Node internals that can't load in Herme
 
 ## Vendored File Modifications
 
-No vendored Node.js files (`libjs-node/`) are currently modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
+One vendored Node.js file (`libjs-node/`) is modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
+
+| File | Change |
+|------|--------|
+| `libjs-node/fs.js` | `require('internal/blob')` moved from the top of the module into `openAsBlob()`, its only user, so that `require('fs')` does not load the Blob implementation. Marked with a `hermes-node:` comment |
 
 ---
 

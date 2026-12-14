@@ -66,8 +66,6 @@ const { isArrayBufferView } = require('internal/util/types');
 
 const binding = internalBinding('fs');
 
-const { createBlobFromFilePath } = require('internal/blob');
-
 const { Buffer } = require('buffer');
 const { isBuffer: BufferIsBuffer } = Buffer;
 const BufferToString = uncurryThis(Buffer.prototype.toString);
@@ -578,6 +576,9 @@ function openAsBlob(path, options = kEmptyObject) {
   // To give ourselves flexibility to maybe return the Blob asynchronously,
   // this API returns a Promise.
   path = getValidatedPath(path);
+  // hermes-node: internal/blob is loaded here, not with the module, so that
+  // requiring fs does not load the Blob implementation and web streams.
+  const { createBlobFromFilePath } = require('internal/blob');
   return PromiseResolve(createBlobFromFilePath(path, { type }));
 }
 

@@ -104,6 +104,40 @@ async function main() {
   assert.strictEqual(await body.text(), 'hi');
   assert.strictEqual((await new Response(new Uint8Array(3)).blob()).size, 3);
 
+  // Nothing reachable from a Blob gives its stored bytes: with them a script
+  // could change what the Blob, and every Blob sliced from it, reads back.
+  {
+    const original = new Blob(['secret-original']);
+    const slice = original.slice(0, 6);
+    const seen = new Set();
+    const visit = (value, depth) => {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function') ||
+          seen.has(value) || depth > 4) {
+        return;
+      }
+      seen.add(value);
+      assert(!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer));
+      for (const key of Reflect.ownKeys(value)) {
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if ('value' in desc)
+          visit(desc.value, depth + 1);
+      }
+    };
+    for (const blob of [original, slice]) {
+      for (const key of Object.getOwnPropertySymbols(blob)) {
+        const handle = blob[key];
+        visit(handle, 0);
+        if (handle !== null && typeof handle === 'object' &&
+            typeof handle.getReader === 'function') {
+          visit(handle.getReader(), 0);
+        }
+      }
+    }
+    assert.strictEqual(await original.text(), 'secret-original');
+    assert.strictEqual(await slice.text(), 'secret');
+    assert.strictEqual(await new Blob([slice, original]).text(), 'secretsecret-original');
+  }
+
   console.log('PASS');
   // CHECK: PASS
 }
