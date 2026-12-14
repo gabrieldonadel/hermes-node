@@ -141,7 +141,9 @@ async function main() {
     });
   }
 
-  // Byte streams: a BYOB reader fills the caller's buffer and detaches it.
+  // Byte streams: a BYOB reader fills a buffer of the size given. Node
+  // detaches the caller's buffer; hermes-node leaves it attached (see
+  // test-byte-stream-buffer-in-use.js), so that is not checked here.
   {
     const stream = new ReadableStream({
       type: 'bytes',
@@ -154,7 +156,7 @@ async function main() {
     const buffer = new ArrayBuffer(4);
     const first = await reader.read(new Uint8Array(buffer));
     assert.deepStrictEqual([...first.value], [1, 2, 3, 4]);
-    assert.strictEqual(buffer.byteLength, 0);
+    assert.strictEqual(first.value.buffer.byteLength, 4);
     const second = await reader.read(new Uint8Array(first.value.buffer));
     assert.deepStrictEqual([...second.value], [5]);
     const last = await reader.read(new Uint8Array(second.value.buffer));

@@ -80,6 +80,10 @@ For `uv_fs_read`/`uv_fs_write` async paths, pass local `uv_buf_t` (or vector's `
 ### `uv_dirent_t.name` Memory Ownership
 `uv_dirent_t.name` points to memory owned by the `uv_fs_t` request. Must extract/copy directory entry names BEFORE calling `uv_fs_req_cleanup`.
 
+### `ArrayBuffer.prototype.transfer` Copies and Does Not Detach
+Hermes has no `ArrayBuffer.prototype.transfer`, which the WHATWG byte streams use to take ownership of a chunk. `libjs/primordials.js` defines the primordial as a copy that leaves the source attached. Detaching (`napi_detach_arraybuffer`) frees the storage Hermes allocated, while a binding may still hold a raw pointer into it: an `fs.read()` on the thread pool, a `uv_write`, a zlib stream. Nothing tells a binding that its buffer was detached, so a detach there is a use-after-free.
+- **Difference from Node:** a buffer given to a byte stream (`controller.enqueue(view)`, a BYOB `read(view)`) is still attached and readable afterwards. The stream works on its own copy, so later writes to the source do not reach it. Test: `test/test-byte-stream-buffer-in-use.js`.
+
 ---
 
 ## Shims and Stubs
