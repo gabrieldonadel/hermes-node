@@ -27,6 +27,11 @@
 // Differences from Node: an operation runs to completion on the calling
 // thread before its promise is returned, and CryptoKey cannot be converted to
 // or from a KeyObject.
+//
+// What a CryptoKey holds (its secret bytes or key handle, its usages, whether
+// it is extractable, and the algorithm its operations use) is in a WeakMap
+// that only this module has. The object that `key.algorithm` returns is a
+// copy made for the caller.
 
 const {
   ArrayBufferPrototypeSlice,
@@ -34,19 +39,20 @@ const {
   ArrayIsArray,
   ArrayPrototypeIncludes,
   ArrayPrototypeSlice,
+  MathCeil,
   ObjectDefineProperties,
-  ObjectDefineProperty,
-  ObjectFreeze,
   PromiseReject,
   PromiseResolve,
   ReflectApply,
   SafeSet,
+  SafeWeakMap,
   StringPrototypeToUpperCase,
   SymbolIterator,
   SymbolToStringTag,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteLength,
   TypedArrayPrototypeGetByteOffset,
+  TypedArrayPrototypeGetSymbolToStringTag,
   TypedArrayPrototypeSet,
   TypedArrayPrototypeSubarray,
   Uint8Array,
@@ -84,15 +90,18 @@ const {
 const {
   isAnyArrayBuffer,
   isArrayBufferView,
-  isDataView,
-  isFloat32Array,
-  isFloat64Array,
 } = require('internal/util/types');
 const { Buffer } = require('buffer');
 
-const kKey = Symbol('kKey');
+// CryptoKey -> { type, material, algorithm, extractable, usages, exposed }.
+// `material` is the secret bytes of a 'secret' key and the binding's key
+// handle of a 'public' or 'private' key. `algorithm` is what the operations
+// read: { name, hash, length, modulusLength, publicExponent }, with `hash` a
+// Web Crypto hash name. `exposed` is the object `key.algorithm` returns.
+const kKeys = new SafeWeakMap();
 
-// Web Crypto hash name -> OpenSSL digest name and HMAC block size in bits.
+// Web Crypto hash name -> OpenSSL digest name, HMAC block size in bits and
+// JWK "alg" of an HMAC key.
 const kHashes = {
   '__proto__': null,
   'SHA-1': { digest: 'sha1', block: 512, jwk: 'HS1' },
@@ -117,8 +126,26 @@ const kAlgorithmNames = {
   'RSASSA-PKCS1-V1_5': 'RSASSA-PKCS1-v1_5',
 };
 
+// The members of each algorithm's dictionaries, beside `name`. They are the
+// only properties read from an algorithm argument.
+const kAlgorithmMembers = {
+  '__proto__': null,
+  'SHA-1': [],
+  'SHA-256': [],
+  'SHA-384': [],
+  'SHA-512': [],
+  'HMAC': ['hash', 'length'],
+  'AES-GCM': ['length', 'iv', 'additionalData', 'tagLength'],
+  'AES-CBC': ['length', 'iv'],
+  'HKDF': ['hash', 'salt', 'info'],
+  'Ed25519': [],
+  'X25519': ['public'],
+  'RSASSA-PKCS1-v1_5': ['hash'],
+};
+
 // DER prefixes of the two curve25519 key types: an SPKI or PKCS#8 structure
-// is the prefix followed by the 32 raw key bytes.
+// is the prefix followed by the 32 raw key bytes. `use` is the JWK "use" of
+// a key of the type.
 const kOkp = {
   '__proto__': null,
   'Ed25519': {
@@ -127,6 +154,7 @@ const kOkp = {
     pkcs8: '302e020100300506032b657004220420',
     publicUsages: ['verify'],
     privateUsages: ['sign'],
+    use: 'sig',
   },
   'X25519': {
     type: 'x25519',
@@ -134,6 +162,7 @@ const kOkp = {
     pkcs8: '302e020100300506032b656e04220420',
     publicUsages: [],
     privateUsages: ['deriveBits', 'deriveKey'],
+    use: 'enc',
   },
 };
 
@@ -141,6 +170,15 @@ const kAllUsages = [
   'encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits',
   'wrapKey', 'unwrapKey',
 ];
+
+// The typed arrays getRandomValues() fills, by %TypedArray%.prototype
+// [Symbol.toStringTag], which reads the array's internal slot.
+const kIntegerTypedArrays = new SafeSet([
+  'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+  'Int32Array', 'Uint32Array', 'BigInt64Array', 'BigUint64Array',
+]);
+
+const kAesGcmTagLengths = [32, 64, 96, 104, 112, 120, 128];
 
 function notSupported(message) {
   return lazyDOMException(message, 'NotSupportedError');
@@ -154,25 +192,41 @@ function operationError(message) {
   return lazyDOMException(message, 'OperationError');
 }
 
-// { name, ...params } with the canonical name, from a string or a dictionary.
+// What the native binding threw, as the OperationError Web Crypto reports.
+function operationFailed(cause) {
+  return lazyDOMException(
+    'The operation failed for an operation-specific reason',
+    { name: 'OperationError', cause });
+}
+
+// { name, ...members } with the canonical name, from a string or a
+// dictionary. The members are read one by one, as Web IDL converts a
+// dictionary: inherited ones count and no other property is touched.
 function normalizeAlgorithm(algorithm, argument) {
-  let result;
+  const isDictionary = algorithm !== null && typeof algorithm === 'object';
+  let name;
   if (typeof algorithm === 'string') {
-    result = { name: algorithm };
-  } else if (algorithm !== null && typeof algorithm === 'object') {
-    result = { ...algorithm };
-    if (result.name === undefined) {
-      throw new ERR_INVALID_ARG_TYPE(
-        `${argument}.name`, 'string', result.name);
-    }
+    name = algorithm;
+  } else if (isDictionary) {
+    name = algorithm.name;
+    if (name === undefined)
+      throw new ERR_INVALID_ARG_TYPE(`${argument}.name`, 'string', name);
   } else {
     throw new ERR_INVALID_ARG_TYPE(
       argument, ['string', 'Object'], algorithm);
   }
-  const name = kAlgorithmNames[StringPrototypeToUpperCase(`${result.name}`)];
+  name = kAlgorithmNames[StringPrototypeToUpperCase(`${name}`)];
   if (name === undefined)
     throw notSupported('Unrecognized algorithm name');
-  result.name = name;
+  const result = { name };
+  if (isDictionary) {
+    const members = kAlgorithmMembers[name];
+    for (let i = 0; i < members.length; i++) {
+      const value = algorithm[members[i]];
+      if (value !== undefined)
+        result[members[i]] = value;
+    }
+  }
   return result;
 }
 
@@ -236,9 +290,9 @@ function toBase64Url(bytes) {
     .toString('base64url');
 }
 
-function fromBase64Url(string, member) {
+function fromBase64Url(string) {
   if (typeof string !== 'string')
-    throw dataError(`Invalid JWK "${member}" member`);
+    throw dataError('Invalid keyData');
   const buf = Buffer.from(string, 'base64url');
   const bytes = new Uint8Array(buf.length);
   TypedArrayPrototypeSet(bytes, buf);
@@ -259,7 +313,10 @@ class CryptoKey {
       extractable: this.extractable,
       algorithm: this.algorithm,
       usages: this.usages,
-    }, { ...options, depth: options.depth == null ? null : options.depth - 1 })}`;
+    }, {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    })}`;
   }
 
   get type() {
@@ -270,8 +327,12 @@ class CryptoKey {
     return getKey(this).extractable;
   }
 
+  // The same object each time, as in Node. It is the caller's: nothing here
+  // reads it back.
   get algorithm() {
-    return getKey(this).algorithm;
+    const internals = getKey(this);
+    internals.exposed ??= exposeAlgorithm(internals.algorithm);
+    return internals.exposed;
   }
 
   get usages() {
@@ -292,25 +353,35 @@ ObjectDefineProperties(CryptoKey.prototype, {
 });
 
 function getKey(key) {
-  const internals = key?.[kKey];
+  const internals = kKeys.get(key);
   if (internals === undefined)
     throw new ERR_INVALID_THIS('CryptoKey');
   return internals;
 }
 
-// `material` is the secret bytes of a 'secret' key and the binding's key
-// handle of a 'public' or 'private' key.
+// The KeyAlgorithm dictionary of a key's algorithm.
+function exposeAlgorithm(algorithm) {
+  const exposed = { name: algorithm.name };
+  if (algorithm.modulusLength !== undefined) {
+    exposed.modulusLength = algorithm.modulusLength;
+    exposed.publicExponent = toBytes(algorithm.publicExponent);
+  }
+  if (algorithm.length !== undefined)
+    exposed.length = algorithm.length;
+  if (algorithm.hash !== undefined)
+    exposed.hash = { name: algorithm.hash };
+  return exposed;
+}
+
 function createKey(type, material, algorithm, extractable, usages) {
   const key = { __proto__: CryptoKey.prototype };
-  ObjectDefineProperty(key, kKey, {
-    __proto__: null,
-    value: {
-      type,
-      material,
-      algorithm: ObjectFreeze(algorithm),
-      extractable: type === 'public' ? true : !!extractable,
-      usages,
-    },
+  kKeys.set(key, {
+    type,
+    material,
+    algorithm,
+    extractable: !!extractable,
+    usages,
+    exposed: undefined,
   });
   return key;
 }
@@ -346,7 +417,7 @@ function checkUsages(usages, allowed, type) {
 // The internals of `key`, which must be a key of `algorithm` that allows
 // `usage`.
 function useKey(key, algorithm, usage) {
-  const internals = key?.[kKey];
+  const internals = kKeys.get(key);
   if (internals === undefined)
     throw new ERR_INVALID_ARG_TYPE('key', 'CryptoKey', key);
   if (internals.algorithm.name !== algorithm.name) {
@@ -362,9 +433,51 @@ function useKey(key, algorithm, usage) {
 
 function hmac(internals, data) {
   const h = new _Hmac();
-  h.init(kHashes[internals.algorithm.hash.name].digest, internals.material);
+  h.init(kHashes[internals.algorithm.hash].digest, internals.material);
   h.update(data);
   return h.digest();
+}
+
+// --- JWK ---------------------------------------------------------------------
+
+// The members of a JWK being imported that every key type has: "kty", "use",
+// "key_ops" and "ext". `use` is the "use" of the algorithm's keys.
+function checkJwk(jwk, kty, use, extractable, usages) {
+  if (jwk === null || typeof jwk !== 'object')
+    throw new ERR_INVALID_ARG_TYPE('keyData', 'JsonWebKey', jwk);
+  if (!jwk.kty)
+    throw dataError('Invalid keyData');
+  if (jwk.kty !== kty)
+    throw dataError('Invalid JWK "kty" Parameter');
+  if (usages.length !== 0 && jwk.use !== undefined && jwk.use !== use)
+    throw dataError('Invalid JWK "use" Parameter');
+
+  const keyOps = jwk.key_ops;
+  if (keyOps !== undefined) {
+    if (!ArrayIsArray(keyOps))
+      throw new ERR_INVALID_ARG_TYPE('keyData.key_ops', 'Array', keyOps);
+    // An operation may be listed once. Unknown ones are skipped.
+    const seen = new SafeSet();
+    for (let i = 0; i < keyOps.length; i++) {
+      if (!ArrayPrototypeIncludes(kAllUsages, keyOps[i]))
+        continue;
+      if (seen.has(keyOps[i]))
+        throw dataError('Duplicate key operation');
+      seen.add(keyOps[i]);
+    }
+    for (let i = 0; i < usages.length; i++) {
+      if (!seen.has(usages[i]))
+        throw dataError('Key operations and usage mismatch');
+    }
+  }
+
+  if (jwk.ext === false && extractable === true)
+    throw dataError('JWK "ext" Parameter and extractable mismatch');
+}
+
+function checkJwkAlg(jwk, ...expected) {
+  if (jwk.alg !== undefined && !ArrayPrototypeIncludes(expected, jwk.alg))
+    throw dataError('JWK "alg" does not match the requested algorithm');
 }
 
 // --- Secret keys ------------------------------------------------------------
@@ -377,35 +490,40 @@ const kSecretUsages = {
   'HKDF': ['deriveKey', 'deriveBits'],
 };
 
-function checkAesLength(bits) {
-  if (bits !== 128 && bits !== 192 && bits !== 256)
-    throw dataError('Invalid key length');
+function aesJwkAlg(name, bits) {
+  return `A${bits}${name.slice(4)}`;
 }
 
-// The algorithm of a secret key holding `bytes`.
+// The `length` member of HmacImportParams or HmacKeyGenParams: a number of
+// bits that is a whole number of bytes. `zero` is the error for 0.
+function checkHmacLength(length, dictionary, zero) {
+  if (typeof length !== 'number' || length !== length >>> 0)
+    throw new ERR_INVALID_ARG_TYPE(`${dictionary}.length`, 'number', length);
+  if (length === 0)
+    throw zero(`${dictionary}.length cannot be 0`);
+  if (length % 8 !== 0)
+    throw notSupported(`Unsupported ${dictionary}.length`);
+}
+
+// The algorithm of a secret key holding `bytes`. `algorithm.length` of an
+// HMAC key has been checked.
 function secretKeyAlgorithm(algorithm, bytes) {
   const bits = bytes.length * 8;
   switch (algorithm.name) {
-    case 'HMAC': {
+    case 'HMAC':
       if (bits === 0)
         throw dataError('Zero-length key is not supported');
-      let length = bits;
-      if (algorithm.length !== undefined) {
-        // A length shorter than the key data masks the last byte's low bits
-        // away; like Node, only a length that fits the data is accepted.
-        if (algorithm.length > bits || algorithm.length <= bits - 8)
-          throw dataError('Invalid key length');
-        length = algorithm.length;
-      }
+      if (algorithm.length !== undefined && algorithm.length !== bits)
+        throw dataError('Invalid key length');
       return {
         name: 'HMAC',
-        hash: { name: normalizeHash(algorithm.hash, 'algorithm.hash') },
-        length,
+        length: bits,
+        hash: normalizeHash(algorithm.hash, 'algorithm.hash'),
       };
-    }
     case 'AES-GCM':
     case 'AES-CBC':
-      checkAesLength(bits);
+      if (bits !== 128 && bits !== 192 && bits !== 256)
+        throw dataError('Invalid key length');
       return { name: algorithm.name, length: bits };
     default:
       return { name: 'HKDF' };
@@ -413,52 +531,46 @@ function secretKeyAlgorithm(algorithm, bytes) {
 }
 
 function importSecretKey(format, keyData, algorithm, extractable, usages) {
-  usages = checkUsages(usages, kSecretUsages[algorithm.name], 'secret');
+  const { name } = algorithm;
+  usages = checkUsages(usages, kSecretUsages[name], 'secret');
+  if (name === 'HMAC' && algorithm.length !== undefined)
+    checkHmacLength(algorithm.length, 'HmacImportParams', dataError);
   let bytes;
+  let keyAlgorithm;
   if (format === 'raw') {
     bytes = toBytes(keyData, 'keyData');
-  } else if (format === 'jwk' && algorithm.name !== 'HKDF') {
-    if (keyData === null || typeof keyData !== 'object')
-      throw new ERR_INVALID_ARG_TYPE('keyData', 'JsonWebKey', keyData);
-    if (keyData.kty !== 'oct')
-      throw dataError('Invalid JWK "kty" Parameter');
-    checkJwk(keyData, extractable, usages);
-    bytes = fromBase64Url(keyData.k, 'k');
+    keyAlgorithm = secretKeyAlgorithm(algorithm, bytes);
+  } else if (format === 'jwk' && name !== 'HKDF') {
+    checkJwk(keyData, 'oct', name === 'HMAC' ? 'sig' : 'enc', extractable,
+             usages);
+    if (name === 'HMAC') {
+      checkJwkAlg(
+        keyData,
+        kHashes[normalizeHash(algorithm.hash, 'algorithm.hash')].jwk);
+    }
+    bytes = fromBase64Url(keyData.k);
+    keyAlgorithm = secretKeyAlgorithm(algorithm, bytes);
+    if (name !== 'HMAC')
+      checkJwkAlg(keyData, aesJwkAlg(name, keyAlgorithm.length));
   } else {
     throw notSupported(
-      `Unable to import ${algorithm.name} key with format ${format}`);
+      `Unable to import ${name} key with format ${format}`);
   }
-  if (algorithm.name === 'HKDF' && extractable) {
+  if (name === 'HKDF' && extractable) {
     throw lazyDOMException(
       'KDF keys are not extractable', 'SyntaxError');
   }
-  return createKey(
-    'secret', bytes, secretKeyAlgorithm(algorithm, bytes), extractable,
-    usages);
-}
-
-// The "ext" and "key_ops" members of a JWK being imported.
-function checkJwk(jwk, extractable, usages) {
-  if (jwk.ext === false && extractable)
-    throw dataError('JWK "ext" Parameter and extractable mismatch');
-  if (jwk.key_ops !== undefined) {
-    if (!ArrayIsArray(jwk.key_ops))
-      throw dataError('Invalid JWK "key_ops" Parameter');
-    for (let i = 0; i < usages.length; i++) {
-      if (!ArrayPrototypeIncludes(jwk.key_ops, usages[i]))
-        throw dataError('Key operations and usage mismatch');
-    }
-  }
+  return createKey('secret', bytes, keyAlgorithm, extractable, usages);
 }
 
 function generateSecretKey(algorithm, extractable, usages) {
   let bits;
   if (algorithm.name === 'HMAC') {
     const hash = normalizeHash(algorithm.hash, 'algorithm.hash');
+    if (algorithm.length !== undefined)
+      checkHmacLength(algorithm.length, 'HmacKeyGenParams', operationError);
     bits = algorithm.length === undefined ?
       kHashes[hash].block : algorithm.length;
-    if (typeof bits !== 'number' || bits <= 0 || bits % 8 !== 0)
-      throw operationError('Invalid key length');
   } else if (algorithm.name === 'HKDF') {
     throw notSupported('HKDF keys cannot be generated');
   } else {
@@ -476,20 +588,29 @@ function generateSecretKey(algorithm, extractable, usages) {
 
 // --- Asymmetric keys ---------------------------------------------------------
 
+// The key handle of an SPKI (public) or PKCS#8 (private) structure. PKCS#8
+// only: the binding's 'der' format also takes a PKCS#1 or SEC1 private key.
 function parseKey(der, isPrivate) {
   try {
-    return _keyParse(der, 'der', isPrivate);
+    return _keyParse(der, isPrivate ? 'pkcs8' : 'der', isPrivate);
   } catch {
     throw dataError('Invalid keyData');
   }
 }
 
+// A handle that holds the public key of `handle` and nothing else.
+function publicHandle(handle) {
+  return _keyParse(_keyExport(handle, false, 'der'), 'der', false);
+}
+
 function importOkpKey(format, keyData, algorithm, extractable, usages) {
-  const okp = kOkp[algorithm.name];
+  const { name } = algorithm;
+  const okp = kOkp[name];
   let isPrivate = false;
   let handle;
   switch (format) {
     case 'raw': {
+      checkUsages(usages, okp.publicUsages, 'public');
       const raw = toView(keyData, 'keyData');
       if (raw.length !== 32)
         throw dataError('Invalid keyData');
@@ -497,27 +618,37 @@ function importOkpKey(format, keyData, algorithm, extractable, usages) {
       break;
     }
     case 'spki':
+      checkUsages(usages, okp.publicUsages, 'public');
       handle = parseKey(toView(keyData, 'keyData'), false);
       break;
     case 'pkcs8':
       isPrivate = true;
+      checkUsages(usages, okp.privateUsages, 'private');
       handle = parseKey(toView(keyData, 'keyData'), true);
       break;
     case 'jwk': {
       if (keyData === null || typeof keyData !== 'object')
         throw new ERR_INVALID_ARG_TYPE('keyData', 'JsonWebKey', keyData);
+      if (!keyData.kty)
+        throw dataError('Invalid keyData');
       if (keyData.kty !== 'OKP')
         throw dataError('Invalid JWK "kty" Parameter');
-      if (keyData.crv !== algorithm.name)
+      if (keyData.crv !== name)
         throw dataError('JWK "crv" Parameter and algorithm name mismatch');
       isPrivate = keyData.d !== undefined;
-      const publicBytes = fromBase64Url(keyData.x, 'x');
+      const requested = checkUsages(
+        usages, isPrivate ? okp.privateUsages : okp.publicUsages,
+        isPrivate ? 'private' : 'public');
+      checkJwk(keyData, 'OKP', okp.use, extractable, requested);
+      if (name === 'Ed25519')
+        checkJwkAlg(keyData, 'Ed25519', 'EdDSA');
+      const publicBytes = fromBase64Url(keyData.x);
       if (publicBytes.length !== 32)
-        throw dataError('Invalid JWK "x" member');
+        throw dataError('Invalid keyData');
       if (isPrivate) {
-        const privateBytes = fromBase64Url(keyData.d, 'd');
+        const privateBytes = fromBase64Url(keyData.d);
         if (privateBytes.length !== 32)
-          throw dataError('Invalid JWK "d" member');
+          throw dataError('Invalid keyData');
         handle = parseKey(
           concatBytes(fromHex(okp.pkcs8), privateBytes), true);
         if (!_timingSafeEqual(_keyExport(handle, false, 'raw'), publicBytes))
@@ -529,24 +660,19 @@ function importOkpKey(format, keyData, algorithm, extractable, usages) {
     }
     default:
       throw notSupported(
-        `Unable to import ${algorithm.name} key with format ${format}`);
+        `Unable to import ${name} key with format ${format}`);
   }
   if (_keyType(handle) !== okp.type)
     throw dataError('Invalid key type');
   const type = isPrivate ? 'private' : 'public';
   usages = checkUsages(
     usages, isPrivate ? okp.privateUsages : okp.publicUsages, type);
-  if (format === 'jwk')
-    checkJwk(keyData, extractable, usages);
-  return createKey(
-    type, handle, { name: algorithm.name }, extractable, usages);
+  return createKey(type, handle, { name }, extractable, usages);
 }
 
 function generateOkpKeyPair(algorithm, extractable, usages) {
-  const okp = kOkp[algorithm.name];
-  // A curve25519 private key is 32 random bytes.
-  const handle = parseKey(
-    concatBytes(fromHex(okp.pkcs8), randomBytes(32)), true);
+  const { name } = algorithm;
+  const okp = kOkp[name];
   const all = checkUsages(
     usages, [...okp.publicUsages, ...okp.privateUsages], 'public');
   const privateUsages = [];
@@ -561,12 +687,14 @@ function generateOkpKeyPair(algorithm, extractable, usages) {
     throw lazyDOMException(
       'Usages cannot be empty when creating a key.', 'SyntaxError');
   }
+  // A curve25519 private key is 32 random bytes.
+  const handle = parseKey(
+    concatBytes(fromHex(okp.pkcs8), randomBytes(32)), true);
   return {
     publicKey: createKey(
-      'public', handle, { name: algorithm.name }, true, publicUsages),
+      'public', publicHandle(handle), { name }, true, publicUsages),
     privateKey: createKey(
-      'private', handle, { name: algorithm.name }, extractable,
-      privateUsages),
+      'private', handle, { name }, extractable, privateUsages),
   };
 }
 
@@ -576,23 +704,23 @@ function importRsaKey(format, keyData, algorithm, extractable, usages) {
       `Unable to import ${algorithm.name} key with format ${format}`);
   }
   const isPrivate = format === 'pkcs8';
+  const type = isPrivate ? 'private' : 'public';
+  usages = checkUsages(usages, isPrivate ? ['sign'] : ['verify'], type);
   const hash = normalizeHash(algorithm.hash, 'algorithm.hash');
   const handle = parseKey(toView(keyData, 'keyData'), isPrivate);
   if (_keyType(handle) !== 'rsa')
     throw dataError('Invalid key type');
-  const type = isPrivate ? 'private' : 'public';
-  usages = checkUsages(usages, isPrivate ? ['sign'] : ['verify'], type);
   const params = _keyRsaParams(handle);
   return createKey(type, handle, {
     name: algorithm.name,
     modulusLength: params.modulusLength,
     publicExponent: toBytes(params.publicExponent),
-    hash: { name: hash },
+    hash,
   }, extractable, usages);
 }
 
 function exportKey(format, key) {
-  const internals = key?.[kKey];
+  const internals = kKeys.get(key);
   if (internals === undefined)
     throw new ERR_INVALID_ARG_TYPE('key', 'CryptoKey', key);
   // 'InvalidAccessException' is the name Node gives this error.
@@ -609,29 +737,26 @@ function exportKey(format, key) {
       return toArrayBuffer(toBytes(material));
     if (format !== 'jwk')
       throw unsupported();
-    const jwk = {
+    return {
       key_ops: ArrayPrototypeSlice(internals.usages),
       ext: true,
       kty: 'oct',
       k: toBase64Url(material),
+      alg: algorithm.name === 'HMAC' ?
+        kHashes[algorithm.hash].jwk :
+        aesJwkAlg(algorithm.name, algorithm.length),
     };
-    jwk.alg = algorithm.name === 'HMAC' ?
-      kHashes[algorithm.hash.name].jwk :
-      `A${algorithm.length}${algorithm.name.slice(4)}`;
-    return jwk;
   }
 
   const okp = kOkp[algorithm.name];
   switch (format) {
     case 'spki':
       if (type !== 'public')
-        throw lazyDOMException(
-          'spki exports a public key', 'InvalidAccessError');
+        throw unsupported();
       return toArrayBuffer(_keyExport(material, false, 'der'));
     case 'pkcs8':
       if (type !== 'private')
-        throw lazyDOMException(
-          'pkcs8 exports a private key', 'InvalidAccessError');
+        throw unsupported();
       return toArrayBuffer(_keyExport(material, true, 'der'));
     case 'raw':
       if (okp === undefined || type !== 'public')
@@ -704,8 +829,7 @@ function sign(algorithm, key, data) {
       return toArrayBuffer(_signOneShot(internals.material, null, data));
     case 'RSASSA-PKCS1-v1_5':
       return toArrayBuffer(_signOneShot(
-        internals.material, kHashes[internals.algorithm.hash.name].digest,
-        data));
+        internals.material, kHashes[internals.algorithm.hash].digest, data));
     default:
       throw notSupported(`${algorithm.name} cannot sign`);
   }
@@ -726,8 +850,8 @@ function verify(algorithm, key, signature, data) {
       return _verifyOneShot(internals.material, null, data, signature);
     case 'RSASSA-PKCS1-v1_5':
       return _verifyOneShot(
-        internals.material, kHashes[internals.algorithm.hash.name].digest,
-        data, signature);
+        internals.material, kHashes[internals.algorithm.hash].digest, data,
+        signature);
     default:
       throw notSupported(`${algorithm.name} cannot verify`);
   }
@@ -751,10 +875,8 @@ function cipher(encrypt, algorithm, key, data) {
       const iv = toView(algorithm.iv, 'algorithm.iv');
       const tagBits =
         algorithm.tagLength === undefined ? 128 : algorithm.tagLength;
-      if (tagBits !== 96 && tagBits !== 104 && tagBits !== 112 &&
-          tagBits !== 120 && tagBits !== 128) {
+      if (!ArrayPrototypeIncludes(kAesGcmTagLengths, tagBits))
         throw operationError(`${tagBits} is not a valid AES-GCM tag length`);
-      }
       const tagLength = tagBits / 8;
       const c = new _Cipher(
         `aes-${bits}-gcm`, internals.material, iv, encrypt, tagLength);
@@ -775,9 +897,7 @@ function cipher(encrypt, algorithm, key, data) {
   } catch (err) {
     if (err?.name === 'OperationError')
       throw err;
-    throw lazyDOMException(
-      'The operation failed for an operation-specific reason',
-      { name: 'OperationError', cause: err });
+    throw operationFailed(err);
   }
   throw notSupported(
     `${algorithm.name} cannot ${encrypt ? 'encrypt' : 'decrypt'}`);
@@ -787,20 +907,34 @@ function cipher(encrypt, algorithm, key, data) {
 function deriveBits(algorithm, baseKey, length, usage = 'deriveBits') {
   algorithm = normalizeAlgorithm(algorithm, 'algorithm');
   const internals = useKey(baseKey, algorithm, usage);
+  if (length !== null && (typeof length !== 'number' || !(length >= 0)))
+    throw new ERR_INVALID_ARG_TYPE('length', 'number', length);
   if (algorithm.name === 'HKDF') {
-    if (length === null || length === undefined || length % 8 !== 0)
+    if (length === null)
+      throw operationError('length cannot be null');
+    if (length % 8 !== 0)
       throw operationError('length must be a multiple of 8');
     const hash = normalizeHash(algorithm.hash, 'algorithm.hash');
-    const bytes = _hkdf(
-      kHashes[hash].digest, internals.material,
-      toView(algorithm.salt, 'algorithm.salt'),
-      toView(algorithm.info, 'algorithm.info'), length / 8);
+    const salt = toView(algorithm.salt, 'algorithm.salt');
+    const info = toView(algorithm.info, 'algorithm.info');
+    if (length === 0)
+      return toArrayBuffer(new Uint8Array(0));
+    let bytes;
+    try {
+      // More than 255 blocks of the hash is more than HKDF can produce.
+      bytes = _hkdf(
+        kHashes[hash].digest, internals.material, salt, info, length / 8);
+    } catch (err) {
+      throw operationFailed(err);
+    }
     return toArrayBuffer(toBytes(bytes));
   }
   if (algorithm.name === 'X25519') {
-    if (internals.type !== 'private')
-      throw lazyDOMException('baseKey must be a private key', 'InvalidAccessError');
-    const peer = algorithm.public?.[kKey];
+    if (internals.type !== 'private') {
+      throw lazyDOMException(
+        'baseKey must be a private key', 'InvalidAccessError');
+    }
+    const peer = kKeys.get(algorithm.public);
     if (peer === undefined) {
       throw new ERR_INVALID_ARG_TYPE(
         'algorithm.public', 'CryptoKey', algorithm.public);
@@ -813,16 +947,19 @@ function deriveBits(algorithm, baseKey, length, usage = 'deriveBits') {
     try {
       secret = _diffieHellman(internals.material, peer.material);
     } catch (err) {
-      throw lazyDOMException(
-        'The operation failed for an operation-specific reason',
-        { name: 'OperationError', cause: err });
+      throw operationFailed(err);
     }
-    if (length === null || length === undefined)
+    if (length === null)
       return toArrayBuffer(toBytes(secret));
-    if (length % 8 !== 0 || length > secret.length * 8)
-      throw operationError('Invalid length');
-    return toArrayBuffer(toBytes(
-      TypedArrayPrototypeSubarray(secret, 0, length / 8)));
+    // The first `length` bits: whole bytes, then the high bits of one more
+    // with the rest of it zeroed.
+    const byteLength = MathCeil(length / 8);
+    if (byteLength > secret.length)
+      throw operationError('derived bit length is too small');
+    const bytes = toBytes(TypedArrayPrototypeSubarray(secret, 0, byteLength));
+    if (length % 8 !== 0)
+      bytes[byteLength - 1] &= 0xff << (8 - length % 8);
+    return toArrayBuffer(bytes);
   }
   throw notSupported(`${algorithm.name} cannot derive bits`);
 }
@@ -832,6 +969,10 @@ function deriveKey(algorithm, baseKey, derivedKeyType, extractable, usages) {
   let length;
   switch (derivedKeyType.name) {
     case 'HMAC':
+      if (derivedKeyType.length !== undefined) {
+        checkHmacLength(
+          derivedKeyType.length, 'HmacImportParams', dataError);
+      }
       length = derivedKeyType.length === undefined ?
         kHashes[normalizeHash(derivedKeyType.hash, 'derivedKeyAlgorithm.hash')]
           .block :
@@ -950,9 +1091,8 @@ class Crypto {
       throw new ERR_INVALID_THIS('Crypto');
     if (arguments.length < 1)
       throw new ERR_MISSING_ARGS('typedArray');
-    if (!isArrayBufferView(array) || isDataView(array) ||
-        isFloat32Array(array) || isFloat64Array(array) ||
-        array.constructor?.name === 'Float16Array') {
+    if (!kIntegerTypedArrays.has(
+      TypedArrayPrototypeGetSymbolToStringTag(array))) {
       throw lazyDOMException(
         'The data argument must be an integer-type TypedArray',
         'TypeMismatchError');
