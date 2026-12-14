@@ -266,7 +266,20 @@
     // The modules destructure from it: const { X, Y } = primordials;
     if (typeof globalThis !== 'undefined') {
       globalThis.primordials = primordials;
-      globalThis.internalBinding = internalBinding;
+
+      // Bindings that are written in JavaScript: Node's lib asks for them
+      // with internalBinding(), and here they need no native code.
+      var jsBindings = {
+        __proto__: null,
+        blob: 'internal/hermes/blob',
+        messaging: 'internal/hermes/messaging',
+      };
+      var nativeInternalBinding = internalBinding;
+      globalThis.internalBinding = function internalBinding(name) {
+        var id = jsBindings[name];
+        return id !== undefined ?
+          requireModule(id) : nativeInternalBinding(name);
+      };
       globalThis.require = requireModule;
 
       // Closes this loader's disk fallback for the rest of the process.

@@ -8,6 +8,7 @@
 #include <hermes/node-compat/bindings/node_crypto.h>
 #include <hermes/node-compat/runtime/runtime_state.h>
 #include <node_api.h>
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -676,7 +677,9 @@ static int noPassphrase(char *, int, int, void *) {
 }
 
 /// keyParse(data, format, isPrivate) -> key handle
-/// format is "der" (PKCS#8 for a private key, SPKI for a public key) or "pem".
+/// format is "der" (SPKI for a public key; PKCS#8, or the key type's own
+/// structure such as PKCS#1, for a private key), "pkcs8" (a private key in
+/// PKCS#8 and nothing else) or "pem".
 static napi_value keyParse(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
@@ -699,6 +702,14 @@ static napi_value keyParse(napi_env env, napi_callback_info info) {
           ? PEM_read_bio_PrivateKey(bio, nullptr, noPassphrase, nullptr)
           : PEM_read_bio_PUBKEY(bio, nullptr, noPassphrase, nullptr);
       BIO_free(bio);
+    }
+  } else if (format == "pkcs8") {
+    const unsigned char *p = data;
+    PKCS8_PRIV_KEY_INFO *p8 =
+        d2i_PKCS8_PRIV_KEY_INFO(nullptr, &p, static_cast<long>(len));
+    if (p8) {
+      pkey = EVP_PKCS82PKEY(p8);
+      PKCS8_PRIV_KEY_INFO_free(p8);
     }
   } else {
     const unsigned char *p = data;
@@ -728,6 +739,35 @@ static napi_value keyType(napi_env env, napi_callback_info info) {
   });
   napi_value result;
   napi_create_string_utf8(env, type.c_str(), type.size(), &result);
+  return result;
+}
+
+/// keyRsaParams(handle) -> { modulusLength, publicExponent: Buffer }
+/// The modulus size in bits and the big-endian public exponent of an RSA key.
+static napi_value keyRsaParams(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  EVP_PKEY *pkey = argc >= 1 ? getKey(env, argv[0]) : nullptr;
+  if (!pkey)
+    return nullptr;
+
+  BIGNUM *e = nullptr;
+  if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e) != 1 || !e)
+    return throwOpenSSLError(env, "The key is not an RSA key");
+  std::vector<unsigned char> exponent(static_cast<size_t>(BN_num_bytes(e)) + 1);
+  int exponentLen = BN_bn2bin(e, exponent.data());
+  BN_free(e);
+
+  napi_value result, modulusLength;
+  napi_create_object(env, &result);
+  napi_create_int32(env, EVP_PKEY_get_bits(pkey), &modulusLength);
+  napi_set_named_property(env, result, "modulusLength", modulusLength);
+  napi_set_named_property(
+      env,
+      result,
+      "publicExponent",
+      makeBuffer(env, exponent.data(), static_cast<size_t>(exponentLen)));
   return result;
 }
 
@@ -1304,6 +1344,7 @@ napi_value initCryptoBinding(napi_env env, napi_value exports) {
     {"keyParse",        nullptr, keyParse,        nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
     {"keyType",         nullptr, keyType,         nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
     {"keyExport",       nullptr, keyExport,       nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
+    {"keyRsaParams",    nullptr, keyRsaParams,    nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
     {"signOneShot",     nullptr, signOneShot,     nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
     {"verifyOneShot",   nullptr, verifyOneShot,   nullptr, nullptr, nullptr,  napi_enumerable, nullptr},
     {"diffieHellman",   nullptr, diffieHellman,   nullptr, nullptr, nullptr,  napi_enumerable, nullptr},

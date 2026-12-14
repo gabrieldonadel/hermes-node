@@ -291,6 +291,26 @@ intrinsicNames.forEach(function(name) {
   copyPrototype(original.prototype, primordials, name + 'Prototype');
 });
 
+// ArrayBuffer.prototype.transfer is not in Hermes. The WHATWG byte streams
+// take ownership of a chunk with it. This one returns a copy and leaves the
+// source attached: detaching frees the storage Hermes allocated, and a
+// binding may still hold a pointer into it (an fs.read() or a socket write in
+// progress on the same buffer). Only the primordial is defined:
+// ArrayBuffer.prototype is left as the engine has it.
+if (primordials.ArrayBufferPrototypeTransfer === undefined) {
+  primordials.ArrayBufferPrototypeTransfer = function(buffer, newLength) {
+    var byteLength = primordials.ArrayBufferPrototypeGetByteLength(buffer);
+    if (primordials.ArrayBufferPrototypeGetDetached(buffer))
+      throw new TypeError('Cannot transfer a detached ArrayBuffer');
+    if (newLength === undefined || +newLength === byteLength)
+      return primordials.ArrayBufferPrototypeSlice(buffer, 0);
+    var result = new ArrayBuffer(+newLength);
+    new Uint8Array(result).set(new Uint8Array(
+      buffer, 0, Math.min(byteLength, result.byteLength)));
+    return result;
+  };
+}
+
 // Promise needs bound static methods (e.g. Promise.all needs `this === Promise`).
 ['Promise'].forEach(function(name) {
   var original = globalThis[name];

@@ -92,14 +92,12 @@ AbortSignal.any = function(signals) {
   return signal;
 };
 
-// DOMException polyfill (minimal)
+// The DOMException class is the one globalThis.DOMException names. It is
+// loaded on the first abort.
 function DOMException(message, name) {
-  Error.call(this, message);
-  this.message = message || '';
-  this.name = name || 'Error';
-  this.code = name === 'AbortError' ? 20 : 0;
+  var { DOMException: Impl } = require('internal/hermes/messaging');
+  return new Impl(message, name);
 }
-Object.setPrototypeOf(DOMException.prototype, Error.prototype);
 
 function AbortController() {
   this.signal = new AbortSignal();

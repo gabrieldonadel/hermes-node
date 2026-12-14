@@ -229,3 +229,25 @@ internal/streams/lazy_transform
 # "No such binding: js_stream". Registering it now so landing that binding is
 # the only remaining step.
 internal/js_stream_socket
+
+# WHATWG streams, Blob/File, DOMException and Web Crypto. All of them load on
+# first use: internal/hermes/web_globals defines the globals as lazy getters.
+# internal/hermes/blob and internal/hermes/messaging are the JavaScript
+# bindings behind internalBinding('blob') and internalBinding('messaging').
+stream/web
+internal/webstreams/adapters
+internal/webstreams/compression
+internal/webstreams/encoding
+internal/webstreams/queuingstrategies
+internal/webstreams/readablestream
+internal/webstreams/transfer
+internal/webstreams/transformstream
+internal/webstreams/util
+internal/webstreams/writablestream
+internal/webidl
+internal/worker/io
+internal/file
+internal/hermes/blob
+internal/hermes/messaging
+internal/hermes/web_globals
+internal/crypto/webcrypto

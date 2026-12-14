@@ -391,14 +391,19 @@ static napi_value isInsideNodeModules(napi_env env, napi_callback_info info) {
 
 // ---------------------------------------------------------------------------
 // defineLazyProperties(target, id, keys[, enumerable])
-// Defines lazy getter properties on target that require(id)[key] on access.
+// Defines properties on target whose value is require(id)[key], loaded when
+// one is first read. In Node they are lazy data properties. Hermes has none,
+// so each is an accessor until it is first read or assigned, and from then on
+// the writable, configurable data property it is in Node.
 // ---------------------------------------------------------------------------
 
-/// Data stored for each lazy property getter.
+/// Data stored for each lazy property.
 struct LazyPropData {
   napi_ref requireRef; // Reference to the global require function
+  napi_ref targetRef; // Weak reference to the object the property is on
   char *moduleId; // The module ID string (owned)
   char *propKey; // The property key string (owned)
+  bool enumerable;
 
   ~LazyPropData() {
     delete[] moduleId;
@@ -406,13 +411,31 @@ struct LazyPropData {
   }
 };
 
-/// Release the reference and free the data when the lazy property object is
+/// Release the references and free the data when the lazy property object is
 /// garbage collected.
 static void lazyPropDataCleanup(napi_env env, void *data, void * /*hint*/) {
   auto *lpd = static_cast<LazyPropData *>(data);
   if (lpd->requireRef)
     napi_delete_reference(env, lpd->requireRef);
+  if (lpd->targetRef)
+    napi_delete_reference(env, lpd->targetRef);
   delete lpd;
+}
+
+/// Replace the lazy accessor on \p object with a data property holding
+/// \p value.
+static void lazyPropDefineValue(
+    napi_env env,
+    napi_value object,
+    const LazyPropData *lpd,
+    napi_value value) {
+  napi_property_descriptor desc = {};
+  desc.utf8name = lpd->propKey;
+  desc.value = value;
+  desc.attributes = static_cast<napi_property_attributes>(
+      napi_writable | napi_configurable |
+      (lpd->enumerable ? napi_enumerable : napi_default));
+  napi_define_properties(env, object, 1, &desc);
 }
 
 /// Getter callback for lazy properties.
@@ -451,8 +474,39 @@ static napi_value lazyPropGetter(napi_env env, napi_callback_info info) {
   napi_create_string_utf8(env, lpd->propKey, NAPI_AUTO_LENGTH, &propKeyStr);
 
   napi_value result;
-  napi_get_property(env, modExports, propKeyStr, &result);
+  if (napi_get_property(env, modExports, propKeyStr, &result) != napi_ok)
+    return nullptr;
+
+  // The value is loaded: the property becomes a data property of the target.
+  napi_value target = nullptr;
+  if (lpd->targetRef)
+    napi_get_reference_value(env, lpd->targetRef, &target);
+  if (target)
+    lazyPropDefineValue(env, target, lpd, result);
   return result;
+}
+
+/// Setter callback for lazy properties: assigning one, as assigning a data
+/// property, gives the receiver the value and loads nothing.
+static napi_value lazyPropSetter(napi_env env, napi_callback_info info) {
+  void *data;
+  napi_value thisArg;
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, &thisArg, &data);
+  auto *lpd = static_cast<LazyPropData *>(data);
+
+  napi_value value = nullptr;
+  if (argc >= 1)
+    value = argv[0];
+  else
+    napi_get_undefined(env, &value);
+
+  napi_valuetype thisType = napi_undefined;
+  napi_typeof(env, thisArg, &thisType);
+  if (thisType == napi_object || thisType == napi_function)
+    lazyPropDefineValue(env, thisArg, lpd, value);
+  return nullptr;
 }
 
 static napi_value defineLazyProperties(napi_env env, napi_callback_info info) {
@@ -524,16 +578,20 @@ static napi_value defineLazyProperties(napi_env env, napi_callback_info info) {
     } else {
       lpd->requireRef = nullptr;
     }
+    lpd->targetRef = nullptr;
+    napi_create_reference(env, target, 0, &lpd->targetRef);
+    lpd->enumerable = enumerable;
 
     // Attach lpd cleanup to the target object (not a separate getter function).
     // The target outlives any accessor getters defined on it, so the data
     // won't be freed while the getter is still reachable.
     napi_add_finalizer(env, target, lpd, lazyPropDataCleanup, nullptr, nullptr);
 
-    // Define the lazy property as a configurable getter.
+    // Define the lazy property as a configurable accessor.
     napi_property_descriptor desc = {};
     desc.utf8name = keyBuf;
     desc.getter = lazyPropGetter;
+    desc.setter = lazyPropSetter;
     desc.data = lpd;
     desc.attributes = napi_configurable;
     if (enumerable)

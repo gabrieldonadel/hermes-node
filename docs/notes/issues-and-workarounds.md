@@ -80,6 +80,10 @@ For `uv_fs_read`/`uv_fs_write` async paths, pass local `uv_buf_t` (or vector's `
 ### `uv_dirent_t.name` Memory Ownership
 `uv_dirent_t.name` points to memory owned by the `uv_fs_t` request. Must extract/copy directory entry names BEFORE calling `uv_fs_req_cleanup`.
 
+### `ArrayBuffer.prototype.transfer` Copies and Does Not Detach
+Hermes has no `ArrayBuffer.prototype.transfer`, which the WHATWG byte streams use to take ownership of a chunk. `libjs/primordials.js` defines the primordial as a copy that leaves the source attached. Detaching (`napi_detach_arraybuffer`) frees the storage Hermes allocated, while a binding may still hold a raw pointer into it: an `fs.read()` on the thread pool, a `uv_write`, a zlib stream. Nothing tells a binding that its buffer was detached, so a detach there is a use-after-free.
+- **Difference from Node:** a buffer given to a byte stream (`controller.enqueue(view)`, a BYOB `read(view)`) is still attached and readable afterwards. The stream works on its own copy, so later writes to the source do not reach it. Test: `test/test-byte-stream-buffer-in-use.js`.
+
 ---
 
 ## Shims and Stubs
@@ -93,15 +97,23 @@ These are JS files we created to replace Node internals that can't load in Herme
 | `libjs/shims/internal/v8/startup_snapshot.js` | `internal/v8/startup_snapshot` | `isBuildingSnapshot()` returns false; all snapshot functions are stubs |
 | `libjs/shims/internal/abort_controller.js` | `internal/abort_controller` | Minimal implementation using EventEmitter (original needs event_target + webidl + js_transferable chain) |
 | `libjs/shims/internal/event_target.js` | `internal/event_target` | Exports `kWeakHandler`, `kResistStopPropagation` symbols and minimal stubs (original needs `internalBinding('performance')`) |
-| `libjs/shims/internal/blob.js` | `internal/blob` | Stub: `createBlobFromFilePath` throws, `isBlob` returns false |
+| `libjs/shims/internal/hermes/blob.js` | `internalBinding('blob')` | The binding Node's `internal/blob` is written against, in JavaScript: a Blob's parts are Uint8Arrays, kept in a WeakMap that only the module has. `createBlobFromFilePath` (`fs.openAsBlob`) throws |
+| `libjs/shims/internal/hermes/messaging.js` | `internalBinding('messaging')` | `DOMException` only (Node's `internal/per_context/domexception.js` without the transfer hooks); there are no message ports |
+| `libjs/shims/internal/hermes/web_globals.js` | `internal/bootstrap/web/exposed-*.js` | Defines `DOMException`, the WHATWG streams, `Blob`, `File` and `crypto` as globals that load their module when first read. Except `crypto` they are replaceable: an accessor until first read or assigned (Hermes has no lazy data properties), then the writable data property they are in Node |
+| `libjs/shims/internal/crypto/webcrypto.js` | `internal/crypto/webcrypto` | Web Crypto on the binding `libjs/shims/crypto.js` uses (the original needs Node's `KeyObjectHandle` and `*Job` classes). The file's header lists what is implemented |
+| `libjs/shims/internal/worker/io.js` | `internal/worker/io` | `MessageChannel` throws: no worker threads. The WHATWG streams take it from here to transfer a stream |
 | `libjs/shims/internal/url.js` | `internal/url` | Minimal: `toPathIfFileURL`, `pathToFileURL`, `fileURLToPath`, `isURL` |
 | `libjs/shims/internal/process/permission.js` | `internal/process/permission` | Stub: `isEnabled()` returns false, `has()` returns true |
 | `libjs/shims/internal/readline/interface.js` | `internal/readline/interface` | Stub (original chain: readline -> repl/history -> os -> credentials). fs/promises uses Interface only for `FileHandle.readLines()` |
-| `libjs/shims/internal/worker/js_transferable.js` | `internal/worker/js_transferable` | Stub (original needs `internalBinding('messaging')`). Provides Symbol-based kDeserialize/kTransfer/kTransferList and no-op markTransferMode |
+| `libjs/shims/internal/worker/js_transferable.js` | `internal/worker/js_transferable` | Stub (original needs `internalBinding('messaging')`). Provides Symbol-based kClone/kDeserialize/kTransfer/kTransferList, a no-op markTransferMode and a `structuredClone` that throws |
 
 ## Vendored File Modifications
 
-No vendored Node.js files (`libjs-node/`) are currently modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
+One vendored Node.js file (`libjs-node/`) is modified. All previous async generator workaround patches have been reverted now that Hermes supports async generators.
+
+| File | Change |
+|------|--------|
+| `libjs-node/fs.js` | `require('internal/blob')` moved from the top of the module into `openAsBlob()`, its only user, so that `require('fs')` does not load the Blob implementation. Marked with a `hermes-node:` comment |
 
 ---
 
