@@ -14,6 +14,65 @@ comes built in.
 > responsibility for the quality, while conceding that without the AI,
 > none of this would have existed in the first place.
 
+## This fork: Expo Orbit
+
+This is a fork of [tmikov/hermes-node](https://github.com/tmikov/hermes-node).
+Its `orbit-cli-support` branch is the hermes-node that
+[Expo Orbit](https://github.com/expo/orbit) runs its CLI on. The Orbit macOS
+app is a React Native app, and its CLI runs on the app's own Hermes, with no
+Node.js on the user's machine. Orbit pins a commit of this branch in
+`apps/menu-bar/macos/scripts/hermes-node.sh` and downloads that commit's
+prebuilt.
+
+On top of upstream `master`, the branch adds:
+
+- **Embedding in a host that owns the Hermes runtime.** `HermesNodeInstance`
+  and `HermesNodeEmbedder` run hermes-node inside an existing Hermes runtime,
+  such as React Native's ([#1](https://github.com/gabrieldonadel/hermes-node/pull/1)).
+  The embedded runtime has no compiler: its JavaScript is precompiled to
+  bytecode, and `vm.Script` throws.
+- **Apple embed library and prebuilts.** `utils/build-apple-embed-lib.sh`
+  builds `libhermes-node-embed.a` with static OpenSSL and without Hermes. Node-API
+  and JSI resolve against the host's `hermesvm.framework`. The Apple prebuilt
+  workflow publishes the embed library and matching `hermes-engine` pod
+  tarballs as the prerelease `prebuilt-<commit>`. It runs on its own for pushes
+  to `master`; start it by hand (`workflow_dispatch`, with `ref`) for a commit
+  on `orbit-cli-support`.
+- **`crypto` on OpenSSL.** `Hash` and `Hmac`, HKDF, `KeyObject` with
+  `createPrivateKey`/`createPublicKey`, one-shot `sign`/`verify`,
+  `diffieHellman`, ciphers with `createCipheriv`/`createDecipheriv`, and
+  `randomUUID` ([#2](https://github.com/gabrieldonadel/hermes-node/pull/2)).
+- **`tls` and `https` clients** on an OpenSSL memory-BIO engine, including
+  TLS-PSK clients, `secureContext`, and Node's verification in `tls.connect`
+  ([#2](https://github.com/gabrieldonadel/hermes-node/pull/2),
+  [#3](https://github.com/gabrieldonadel/hermes-node/pull/3)).
+- **Web globals:**
+  - `fetch`, `Headers`, `Request` and `Response`.
+  - `AbortController`, `AbortSignal`, `EventTarget` and `Event`.
+  - WHATWG streams, `CompressionStream`/`DecompressionStream`, `Blob`, `File`
+    and `DOMException`.
+  - Web Crypto (`crypto.getRandomValues`, `randomUUID` and a subset of
+    `crypto.subtle`) ([#4](https://github.com/gabrieldonadel/hermes-node/pull/4)).
+  - Node's side-effect-free RegExp helpers work without a compiler, so web
+    streams also work when embedded
+    ([#5](https://github.com/gabrieldonadel/hermes-node/pull/5)).
+- **Smaller fixes:** running precompiled `.hbc` entry points, writable `zlib`
+  prototype methods, `process.env` Proxy invariants, and `punycode` and other
+  missing embedded modules.
+
+What Orbit's CLI relies on:
+
+- the Apple embed library
+- `crypto` and TLS-PSK, for pairing iPhones over Wi-Fi
+- `fetch` and the web globals, for Apple ID sign-in and IPA resigning with
+  [ipa-resign](https://github.com/expo/apple-resign)
+- Node-API addons loaded with `process.dlopen`
+
+The sections below describe upstream hermes-node, except where they mention
+this fork. Known gaps and workarounds, including what Web Crypto doesn't
+support yet, are in
+[docs/notes/issues-and-workarounds.md](docs/notes/issues-and-workarounds.md).
+
 ## Status
 
 Early and experimental. Lots works, lots doesn't. Useful for trying things
@@ -523,14 +582,19 @@ functionality:
 - `child_process` (`spawn`, `spawnSync`, and friends)
 - `tty`, REPL
 - `process.stdin` / `stdout` / `stderr` as proper streams
+- In this fork: `crypto` (OpenSSL), `tls` and `https` clients, `fetch`, the
+  `AbortController` / `AbortSignal` / `EventTarget` globals, web streams,
+  `Blob` / `File` and Web Crypto. See [This fork](#this-fork-expo-orbit).
 
 Coverage gets thinner past that. Notable things that don't work yet, or only
 partially:
 
 - `worker_threads`, `cluster` (single-threaded only)
 - `crypto`, `tls`, `https` (the latter two are stub modules that throw on
-  any use, since there is no TLS implementation)
-- `Atomics`, `AbortSignal` / `AbortController` globals
+  any use, since there is no TLS implementation). This fork has them, without
+  a TLS server.
+- `Atomics`, `AbortSignal` / `AbortController` globals (this fork has the
+  latter two)
 - V8-API native addons (those written against `v8.h` / NAN). Node-API
   addons are supported, see [Limitations](#limitations).
 
